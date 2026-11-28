@@ -334,11 +334,318 @@ final class UninstallTests: XCTestCase {
         XCTAssertTrue(longName.hasPrefix("App ("))
     }
 
+    func testRelatedSelectionDefaultsToCachesAndLogsOnly() throws {
+        try makeApp(relativePath: "Editor.app")
+        let items = try makeRelatedItems()
+        XCTAssertFalse(items.isEmpty)
+
+        let selection = RelatedSelection(allowsRelatedRemoval: true, items: items)
+        XCTAssertEqual(selection.selectedIDs, Set(items.filter { $0.category.selectedByDefault }.map(\.id)))
+        XCTAssertTrue(selection.isComplete)
+        XCTAssertEqual(selection.selectedBytes,
+                       items.filter { selection.selectedIDs.contains($0.id) }
+                           .reduce(0) { $0 + $1.usage.bytes })
+    }
+
+    func testRelatedSelectionHonoursExplicitChecksAndUnchecks() throws {
+        try makeApp(relativePath: "Editor.app")
+        let items = try makeRelatedItems()
+        let cache = try XCTUnwrap(items.first { $0.category == .cache })
+        let logs = try XCTUnwrap(items.first { $0.category == .logs })
+        let preferences = try XCTUnwrap(items.first { $0.category == .preferences })
+
+        // Unchecking the cache keeps the log, which the user never decided about.
+        let checked = RelatedSelection(allowsRelatedRemoval: true, items: items)
+            .deselecting(cache).selecting(preferences)
+        XCTAssertEqual(checked.selectedIDs, Set([logs.id, preferences.id]))
+        XCTAssertEqual(checked.selectedBytes, logs.usage.bytes + preferences.usage.bytes)
+
+        let none = checked.selectingNone()
+        XCTAssertTrue(none.selectedIDs.isEmpty)
+        XCTAssertEqual(none.selectedBytes, 0)
+
+        let all = none.selectingAll()
+        XCTAssertEqual(all.selectedIDs, Set(items.filter(\.canRemove).map(\.id)))
+    }
+
+    func testPartiallyMeasuredFolderRequiresAnExplicitCheck() throws {
+        try makeApp(relativePath: "Editor.app")
+        let locked = library.appendingPathComponent("Caches/\(identifier)/Locked", isDirectory: true)
+        try makeFile(at: locked.appendingPathComponent("data"))
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+
+        let app = try XCTUnwrap(scanner.discover().first)
+        let item = try XCTUnwrap(scanner.measure(app).relatedItems.first)
+        XCTAssertTrue(item.requiresExplicitSelection)
+        let selection = RelatedSelection(allowsRelatedRemoval: true, items: [item])
+        XCTAssertTrue(selection.selectedIDs.isEmpty)
+        XCTAssertTrue(selection.selectingAll().selectedIDs.isEmpty)
+        XCTAssertEqual(selection.selecting(item).selectedIDs, [item.id])
+        XCTAssertFalse(selection.selecting(item).isComplete)
+    }
+
+    func testRelatedSelectionKeepsDecisionsForItemsDiscoveredLater() throws {
+        try makeApp(relativePath: "Editor.app")
+        let first = try makeRelatedItems()
+        let cache = try XCTUnwrap(first.first { $0.category == .cache })
+        let preferences = try XCTUnwrap(first.first { $0.category == .preferences })
+
+        // The user unchecks the cache and checks the preferences.
+        let decided = RelatedSelection(allowsRelatedRemoval: true, items: first)
+            .deselecting(cache).selecting(preferences)
+
+        // A rescan finds a saved-state folder that was not there before.
+        let savedState = library.appendingPathComponent("Saved Application State/\(identifier).savedState")
+        try makeFile(at: savedState.appendingPathComponent("data"))
+        let rescanned = try makeRelatedItems()
+        let savedItem = try XCTUnwrap(rescanned.first { $0.url.path == savedState.path })
+
+        let carried = RelatedSelection(allowsRelatedRemoval: true, items: rescanned,
+                                       checked: decided.checked, unchecked: decided.unchecked)
+        XCTAssertFalse(carried.selectedIDs.contains(cache.id), "an unchecked item stays unchecked")
+        XCTAssertTrue(carried.selectedIDs.contains(preferences.id), "a checked item stays checked")
+        XCTAssertFalse(carried.selectedIDs.contains(savedItem.id),
+                       "a newly discovered non-default item is not selected")
+    }
+
+    func testRelatedSelectionIsEmptyForSharedAndUnverifiableRows() throws {
+        try makeApp(relativePath: "Editor.app")
+        let items = try makeRelatedItems()
+        XCTAssertFalse(items.isEmpty)
+
+        XCTAssertTrue(RelatedSelection(allowsRelatedRemoval: false, items: items).selectedIDs.isEmpty)
+
+        // An item that cannot be verified never counts, even if explicitly checked.
+        let cache = try XCTUnwrap(items.first { $0.category == .cache })
+        let unverifiable = RelatedItem(url: cache.url, category: .cache, identity: nil,
+                                       usage: .unavailable)
+        let forced = RelatedSelection(allowsRelatedRemoval: true, items: [unverifiable],
+                                      checked: [unverifiable.id])
+        XCTAssertTrue(forced.selectedIDs.isEmpty)
+        XCTAssertEqual(forced.selectedBytes, 0)
+    }
+
+    /// Creates the related files the other tests use and returns the measured items.
+    private func makeRelatedItems() throws -> [RelatedItem] {
+        try makeFile(at: library.appendingPathComponent("Caches/\(identifier)/data"))
+        try makeFile(at: library.appendingPathComponent("Logs/\(identifier)/data"))
+        try makeFile(at: library.appendingPathComponent("Preferences/\(identifier).plist"))
+        try makeFile(at: library.appendingPathComponent("Application Support/\(identifier)/data"))
+        let app = try XCTUnwrap(scanner.discover().first)
+        return scanner.measure(app).relatedItems
+    }
+
+    func testMeasurementPrioritizesSelectionWithoutDroppingOtherApps() {
+        XCTAssertEqual(ScanCoordinator.measurementOrder(count: 4, preferring: 2), [2, 0, 1, 3])
+        XCTAssertEqual(ScanCoordinator.measurementOrder(count: 4, preferring: nil), [0, 1, 2, 3])
+        XCTAssertEqual(ScanCoordinator.measurementOrder(count: 0, preferring: 2), [])
+    }
+
+    func testDiscoveryDistinguishesRequiredOptionalAndUninspectableLocations() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let broken = apps.appendingPathComponent("Broken.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: broken, withIntermediateDirectories: true)
+        let required = root.appendingPathComponent("MissingRequired", isDirectory: true)
+        let optional = root.appendingPathComponent("MissingOptional", isDirectory: true)
+        let scanner = AppScanner(applicationDirectories: [apps, required, optional], libraryDirectory: library,
+                                 optionalDirectories: [optional])
+        let result = await scanner.discoverConcurrently()
+        XCTAssertEqual(result.apps.map(\.name), ["Editor"])
+        XCTAssertEqual(Set(result.incompleteLocations.map(\.lastPathComponent)), Set([required.lastPathComponent, broken.lastPathComponent]))
+    }
+
+    func testMeasuresExactMatchAdditionalLeftoverLocations() throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+
+        let locations: [(path: String, category: RelatedCategory, directory: Bool)] = [
+            ("LaunchAgents/\(identifier).plist", .launchAgent, false),
+            ("Preferences/\(identifier)", .preferences, true),
+            ("Application Scripts/\(identifier).plist", .scripts, false),
+            ("PreferencePanes/\(identifier).prefPane", .preferencePane, true),
+            ("Internet Plug-Ins/\(identifier).plugin", .plugin, true),
+            ("QuickLook/\(identifier).qlgenerator", .quickLook, true),
+            ("Application Support/CrashReporter/\(identifier)", .diagnostics, true),
+            ("PreferencePanes/\(identifier)", .preferencePane, true),
+            ("Internet Plug-Ins/\(identifier)", .plugin, true),
+        ]
+        var fixtureFiles: [URL] = []
+        for location in locations {
+            let url = library.appendingPathComponent(location.path)
+            if location.directory {
+                let leaf = url.appendingPathComponent("Contents/Info.plist")
+                try makeFile(at: leaf)
+                fixtureFiles.append(leaf)
+            } else {
+                try makeFile(at: url)
+                fixtureFiles.append(url)
+            }
+        }
+
+        // Similarly named neighbours must not be treated as leftovers.
+        try makeFile(at: library.appendingPathComponent("LaunchAgents/\(identifier)Extra.plist"))
+        try makeFile(at: library.appendingPathComponent("PreferencePanes/\(identifier)Other.prefPane/Contents/Info.plist"))
+        try makeFile(at: library.appendingPathComponent("Preferences/\(identifier)Extra/Settings.plist"))
+
+        let footprint = scanner.measure(app)
+        XCTAssertTrue(footprint.isComplete)
+        XCTAssertEqual(footprint.relatedItems.count, locations.count)
+        XCTAssertTrue(footprint.relatedItems.allSatisfy(\.canRemove))
+        XCTAssertFalse(footprint.relatedItems.contains { $0.category.selectedByDefault })
+        let byPath = Dictionary(uniqueKeysWithValues: footprint.relatedItems.map { ($0.url.path, $0.category) })
+        for location in locations {
+            let url = library.appendingPathComponent(location.path)
+            XCTAssertEqual(byPath[url.path], location.category, "missing \(location.path)")
+        }
+        XCTAssertNil(byPath[library.appendingPathComponent("LaunchAgents/\(identifier)Extra.plist").path])
+        XCTAssertNil(byPath[library.appendingPathComponent("PreferencePanes/\(identifier)Other.prefPane").path])
+        XCTAssertNil(byPath[library.appendingPathComponent("Preferences/\(identifier)Extra").path])
+        let expectedBytes = try fixtureFiles.reduce(into: Int64(0)) {
+            $0 += try allocatedBytes($1)
+        }
+        XCTAssertEqual(footprint.relatedBytes, expectedBytes)
+    }
+
+    func testHardLinksAcrossRelatedCategoriesAreCountedOnce() throws {
+        try makeApp(relativePath: "Editor.app")
+        let cache = library.appendingPathComponent("Caches/\(identifier)/data")
+        try makeFile(at: cache)
+        let log = library.appendingPathComponent("Logs/\(identifier)/data")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.linkItem(at: cache, to: log)
+        let footprint = scanner.measure(try XCTUnwrap(scanner.discover().first))
+        XCTAssertEqual(footprint.relatedBytes, try allocatedBytes(cache))
+    }
+
+    func testDiscoversBundledUninstaller() throws {
+        try makeApp(relativePath: "Editor.app")
+        let uninstaller = try makeApp(relativePath: "Editor.app/Contents/Uninstall Editor.app")
+        let detected = try XCTUnwrap(scanner.discover().first?.vendorUninstaller)
+        XCTAssertEqual(detected.lastPathComponent, uninstaller.lastPathComponent)
+        XCTAssertEqual(AppScanner.fileIdentity(at: detected), AppScanner.fileIdentity(at: uninstaller))
+    }
+
+    func testBundleIdentifiersWithExtraCharactersAreScanned() throws {
+        let customIdentifier = "ch.lkmc.Uninstall.Editor_Tool"
+        try makeApp(relativePath: "Editor.app", bundleIdentifier: customIdentifier)
+        try makeFile(at: library.appendingPathComponent("Caches/\(customIdentifier)/data"))
+        let app = try XCTUnwrap(scanner.discover().first)
+        XCTAssertEqual(app.bundleIdentifier, customIdentifier)
+
+        let footprint = scanner.measure(app)
+        let cache = try XCTUnwrap(footprint.relatedItems.first { $0.category == .cache })
+        XCTAssertTrue(cache.canRemove)
+        XCTAssertTrue(footprint.isComplete)
+    }
+
+    func testUnexpectedCandidateErrorsAreVisibleInsteadOfAbsent() throws {
+        try makeApp(relativePath: "Editor.app")
+        // A regular file where the Caches directory should be makes lstat fail
+        // with ENOTDIR for every candidate underneath it.
+        try Data().write(to: library.appendingPathComponent("Caches"))
+        let app = try XCTUnwrap(scanner.discover().first)
+
+        let footprint = scanner.measure(app)
+        let item = try XCTUnwrap(footprint.relatedItems.first)
+        XCTAssertEqual(item.url.path, library.appendingPathComponent("Caches/\(identifier)").path)
+        XCTAssertFalse(item.canRemove)
+        XCTAssertFalse(footprint.isComplete)
+    }
+
+    func testLastOpenedLabelBuckets() throws {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        func label(_ seconds: TimeInterval) -> String {
+            lastOpenedLabel(now.addingTimeInterval(-seconds), now: now)
+        }
+        func absolute(_ seconds: TimeInterval) -> String {
+            now.addingTimeInterval(-seconds).formatted(date: .abbreviated, time: .omitted)
+        }
+        XCTAssertEqual(label(-60), absolute(-60), "a future date falls back to absolute")
+        XCTAssertEqual(label(0), "Just now")
+        XCTAssertEqual(label(59), "Just now")
+        XCTAssertEqual(label(60), "1 min ago")
+        XCTAssertEqual(label(3_599), "59 mins ago")
+        XCTAssertEqual(label(3_600), "1 hr ago")
+        XCTAssertEqual(label(86_399), "23 hrs ago")
+        XCTAssertEqual(label(86_400), "1 day ago")
+        XCTAssertEqual(label(604_799), "6 days ago")
+        XCTAssertEqual(label(604_800), absolute(604_800), "past a week it falls back to absolute")
+    }
+
+    func testSearchMatchesNameBundleIDAndPath() throws {
+        try makeApp(relativePath: "Utilities/Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+
+        XCTAssertTrue(appMatchesSearchTerm(app, ""))
+        XCTAssertTrue(appMatchesSearchTerm(app, "   "))
+        XCTAssertTrue(appMatchesSearchTerm(app, "editor"), "case-insensitive name")
+        let vendorPrefix = identifier.split(separator: ".").dropLast().joined(separator: ".")
+        XCTAssertTrue(appMatchesSearchTerm(app, vendorPrefix), "bundle identifier prefix")
+        XCTAssertTrue(appMatchesSearchTerm(app, "utili"), "a path component")
+        XCTAssertTrue(appMatchesSearchTerm(app, "Utilities/Editor.app"))
+        XCTAssertTrue(appMatchesSearchTerm(app, "~/Utilities/", homePath: app.url.deletingLastPathComponent().deletingLastPathComponent().path))
+        XCTAssertFalse(appMatchesSearchTerm(app, "photoshop"))
+    }
+
+    @MainActor
+    func testAppFilterMatchesRowsByState() throws {
+        try makeApp(relativePath: "Editor.app")
+        try makeFile(at: library.appendingPathComponent("Caches/\(identifier)/data"))
+        let app = try XCTUnwrap(scanner.discover().first)
+        let row = AppRow(app: app, observedLaunch: nil, hasOtherInstallations: false)
+
+        XCTAssertTrue(AppModel.row(row, matches: .all, isRunning: false))
+        XCTAssertTrue(AppModel.row(row, matches: .removable, isRunning: false))
+        XCTAssertFalse(AppModel.row(row, matches: .protectedApps, isRunning: false))
+        XCTAssertTrue(AppModel.row(row, matches: .running, isRunning: true))
+        XCTAssertFalse(AppModel.row(row, matches: .running, isRunning: false))
+        XCTAssertFalse(AppModel.row(row, matches: .relatedFiles, isRunning: false))
+
+        row.footprint = scanner.measure(app)
+        XCTAssertTrue(AppModel.row(row, matches: .relatedFiles, isRunning: false))
+
+        let protected = InstalledApp(id: app.id, url: app.url, name: app.name,
+                                     bundleIdentifier: app.bundleIdentifier, identity: app.identity,
+                                     lastOpened: app.lastOpened, isProtected: true,
+                                     vendorUninstaller: nil)
+        let protectedRow = AppRow(app: protected, observedLaunch: nil, hasOtherInstallations: false)
+        XCTAssertTrue(AppModel.row(protectedRow, matches: .protectedApps, isRunning: false))
+        XCTAssertFalse(AppModel.row(protectedRow, matches: .removable, isRunning: false))
+    }
+
+    @MainActor
+    func testLocalRemovalClearsDuplicateFlagAndKeepsOtherFootprint() throws {
+        try makeApp(relativePath: "Editor.app")
+        try makeApp(relativePath: "Alternate/Editor.app")
+        let copies = scanner.discover()
+        XCTAssertEqual(copies.count, 2)
+        var rows = copies.map { AppRow(app: $0, observedLaunch: nil, hasOtherInstallations: true) }
+        rows[1].footprint = scanner.measure(copies[1])
+        let measured = rows[1].footprint?.totalBytes
+        AppModel.removeRow(copies[0], from: &rows)
+        XCTAssertEqual(rows.map(\.id), [copies[1].id])
+        XCTAssertEqual(rows.first?.hasOtherInstallations, false)
+        XCTAssertEqual(rows.first?.footprint?.totalBytes, measured)
+    }
+
+    func testRemovalPlanCarriesPartialSizeAndDistinguishesUnmeasured() throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let item = RelatedItem(url: app.url, category: .cache, identity: app.identity,
+                               usage: DiskUsage(bytes: 5, isComplete: false))
+        let bundle = DiskUsage(bytes: 10, isComplete: true)
+        let plan = RemovalPlan(app: app, relatedItems: [item], bundleUsage: bundle)
+        XCTAssertEqual(plan.selectedUsage?.bytes, 15)
+        XCTAssertEqual(plan.selectedUsage?.isComplete, false)
+        XCTAssertNil(RemovalPlan(app: app, relatedItems: []).selectedUsage)
+    }
+
     @discardableResult
-    private func makeApp(relativePath: String) throws -> URL {
+    private func makeApp(relativePath: String, bundleIdentifier: String? = nil) throws -> URL {
         let app = apps.appendingPathComponent(relativePath, isDirectory: true).standardizedFileURL
         let plist = app.appendingPathComponent("Contents/Info.plist")
-        let info = ["CFBundleIdentifier": identifier, "CFBundlePackageType": "APPL"]
+        let info = ["CFBundleIdentifier": bundleIdentifier ?? identifier, "CFBundlePackageType": "APPL"]
         let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         try makeFile(at: plist, data: data)
         return app

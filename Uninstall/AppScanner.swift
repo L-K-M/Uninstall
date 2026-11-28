@@ -25,16 +25,18 @@ struct InstalledApp: Identifiable, Sendable {
     let lastOpened: Date?
     let isProtected: Bool
     let vendorUninstaller: URL?
+    var version: String? = nil
 }
 
 struct DiskUsage: Sendable {
     let bytes: Int64
     let isComplete: Bool
+    var hasOnlyUnreadableChildren = false
 
     static let unavailable = DiskUsage(bytes: 0, isComplete: false)
 }
 
-enum RelatedCategory: String, Sendable {
+enum RelatedCategory: String, CaseIterable, Sendable {
     case cache = "Cache"
     case logs = "Logs"
     case preferences = "Preferences"
@@ -43,6 +45,11 @@ enum RelatedCategory: String, Sendable {
     case webData = "Website Data"
     case scripts = "Application Scripts"
     case container = "App Container"
+    case launchAgent = "Launch Agent"
+    case preferencePane = "Preference Pane"
+    case plugin = "Plug-in"
+    case quickLook = "Quick Look"
+    case diagnostics = "Diagnostics"
 
     var selectedByDefault: Bool {
         self == .cache || self == .logs
@@ -56,6 +63,12 @@ enum RelatedCategory: String, Sendable {
             "Resets stored preferences."
         case .webData:
             "May include sign-in data."
+        case .launchAgent:
+            "May stop a background helper from launching."
+        case .preferencePane, .plugin, .quickLook:
+            "Removes an integration provided by this app."
+        case .diagnostics:
+            "May remove diagnostic and crash-report data."
         default:
             nil
         }
@@ -70,7 +83,11 @@ struct RelatedItem: Identifiable, Sendable {
     let usage: DiskUsage
     var needsContainerScan = false
 
-    var canRemove: Bool { identity != nil && usage.isComplete }
+    var canRemove: Bool {
+        identity != nil && !needsContainerScan && (usage.isComplete || usage.hasOnlyUnreadableChildren)
+    }
+
+    var requiresExplicitSelection: Bool { canRemove && !usage.isComplete }
 }
 
 struct AppFootprint: Sendable {
@@ -85,9 +102,15 @@ struct AppFootprint: Sendable {
     }
 }
 
+struct AppDiscovery: Sendable {
+    let apps: [InstalledApp]
+    let incompleteLocations: [URL]
+}
+
 struct AppScanner: Sendable {
     let applicationDirectories: [URL]
     let libraryDirectory: URL
+    private let optionalDirectories: Set<URL>
 
     static var standard: Self {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -97,42 +120,118 @@ struct AppScanner: Sendable {
                 home.appendingPathComponent("Applications", isDirectory: true),
                 URL(fileURLWithPath: "/System/Applications", isDirectory: true),
             ],
-            libraryDirectory: home.appendingPathComponent("Library", isDirectory: true)
+            libraryDirectory: home.appendingPathComponent("Library", isDirectory: true),
+            optionalDirectories: [home.appendingPathComponent("Applications", isDirectory: true)]
         )
     }
 
-    init(applicationDirectories: [URL], libraryDirectory: URL) {
+    init(applicationDirectories: [URL], libraryDirectory: URL, optionalDirectories: Set<URL> = []) {
         self.applicationDirectories = applicationDirectories.map { $0.resolvingSymlinksInPath() }
         self.libraryDirectory = libraryDirectory.resolvingSymlinksInPath()
+        self.optionalDirectories = Set(optionalDirectories.map { $0.resolvingSymlinksInPath() })
     }
 
     func discover() -> [InstalledApp] {
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .volumeIsReadOnlyKey]
+        discoverWithDiagnostics().apps
+    }
+
+    private struct Candidate: Sendable {
+        let url: URL
+        let readOnly: Bool
+    }
+
+    func discoverWithDiagnostics() -> AppDiscovery {
+        let (candidates, incompleteLocations) = discoverCandidates()
+        return inventory(candidates, inspected: candidates.map(inspect), incompleteLocations: incompleteLocations)
+    }
+
+    func discoverConcurrently() async -> AppDiscovery {
+        let (candidates, incompleteLocations) = discoverCandidates()
+        let inspected = await withTaskGroup(of: (Int, InstalledApp?).self) { group in
+            var remaining = candidates.indices.makeIterator()
+            func enqueueNext() {
+                guard let index = remaining.next() else { return }
+                let candidate = candidates[index]
+                group.addTask { (index, Task.isCancelled ? nil : inspect(candidate)) }
+            }
+            for _ in 0..<min(4, candidates.count) { enqueueNext() }
+            var inspected = [InstalledApp?](repeating: nil, count: candidates.count)
+            for await (index, app) in group {
+                if Task.isCancelled { break }
+                inspected[index] = app
+                enqueueNext()
+            }
+            return inspected
+        }
+        return inventory(candidates, inspected: inspected, incompleteLocations: incompleteLocations)
+    }
+
+    private func inspect(_ candidate: Candidate) -> InstalledApp? {
+        makeApp(at: candidate.url, readOnly: candidate.readOnly)
+    }
+
+    private func inventory(_ candidates: [Candidate], inspected: [InstalledApp?],
+                           incompleteLocations: [URL]) -> AppDiscovery {
+        var failures = incompleteLocations
         var seen = Set<String>()
         var apps: [InstalledApp] = []
+        for (candidate, app) in zip(candidates, inspected) {
+            if let app {
+                if seen.insert(app.id).inserted { apps.append(app) }
+            } else {
+                failures.append(candidate.url)
+            }
+        }
+        var seenFailures = Set<URL>()
+        return AppDiscovery(apps: apps, incompleteLocations: failures.filter { seenFailures.insert($0).inserted })
+    }
+
+    private func discoverCandidates() -> ([Candidate], [URL]) {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .volumeIsReadOnlyKey]
+        var seen = Set<URL>()
+        var candidates: [Candidate] = []
+        var incompleteLocations: [URL] = []
 
         for directory in applicationDirectories {
+            if Task.isCancelled { break }
+            var info = stat()
+            if lstat(directory.path, &info) != 0 {
+                if errno != ENOENT || !optionalDirectories.contains(directory) { incompleteLocations.append(directory) }
+                continue
+            }
+            guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+                incompleteLocations.append(directory)
+                continue
+            }
             guard let contents = FileManager.default.enumerator(
                 at: directory,
                 includingPropertiesForKeys: Array(keys),
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else { continue }
+                options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                errorHandler: { url, _ in
+                    incompleteLocations.append(url)
+                    return true
+                }
+            ) else {
+                incompleteLocations.append(directory)
+                continue
+            }
 
             for case let url as URL in contents {
-                if Task.isCancelled { return apps }
-                guard let values = try? url.resourceValues(forKeys: keys),
-                      values.isDirectory == true, values.isSymbolicLink != true
-                else { continue }
+                if Task.isCancelled { return (candidates, incompleteLocations) }
+                guard let values = try? url.resourceValues(forKeys: keys) else {
+                    incompleteLocations.append(url)
+                    continue
+                }
+                guard values.isDirectory == true, values.isSymbolicLink != true else { continue }
                 if url.pathExtension.lowercased() == "app" {
                     contents.skipDescendants()
-                    guard let app = makeApp(at: url, readOnly: values.volumeIsReadOnly == true),
-                          seen.insert(app.id).inserted
-                    else { continue }
-                    apps.append(app)
+                    if seen.insert(url).inserted {
+                        candidates.append(Candidate(url: url, readOnly: values.volumeIsReadOnly == true))
+                    }
                 }
             }
         }
-        return apps
+        return (candidates, incompleteLocations)
     }
 
     func measure(_ app: InstalledApp, includingContainers: Bool = false) -> AppFootprint {
@@ -146,6 +245,7 @@ struct AppScanner: Sendable {
             ("Caches/\(identifier)", .cache),
             ("Logs/\(identifier)", .logs),
             ("Preferences/\(identifier).plist", .preferences),
+            ("Preferences/\(identifier)", .preferences),
             ("Application Support/\(identifier)", .support),
             ("Saved Application State/\(identifier).savedState", .savedState),
             ("HTTPStorages/\(identifier)", .webData),
@@ -153,6 +253,14 @@ struct AppScanner: Sendable {
             ("Cookies/\(identifier).binarycookies", .webData),
             ("WebKit/\(identifier)", .webData),
             ("Application Scripts/\(identifier)", .scripts),
+            ("Application Scripts/\(identifier).plist", .scripts),
+            ("LaunchAgents/\(identifier).plist", .launchAgent),
+            ("PreferencePanes/\(identifier)", .preferencePane),
+            ("PreferencePanes/\(identifier).prefPane", .preferencePane),
+            ("Internet Plug-Ins/\(identifier)", .plugin),
+            ("Internet Plug-Ins/\(identifier).plugin", .plugin),
+            ("QuickLook/\(identifier).qlgenerator", .quickLook),
+            ("Application Support/CrashReporter/\(identifier)", .diagnostics),
             ("Containers/\(identifier)", .container),
         ]
 
@@ -183,7 +291,8 @@ struct AppScanner: Sendable {
 
             var info = stat()
             guard lstat(url.path, &info) == 0 else {
-                if errno == EACCES || errno == EPERM {
+                if errno != ENOENT {
+                    relatedInventoryComplete = false
                     relatedItems.append(RelatedItem(url: url, category: candidate.category,
                                                     identity: nil, usage: .unavailable))
                 }
@@ -218,15 +327,13 @@ struct AppScanner: Sendable {
 
     private static func isPathComponent(_ identifier: String) -> Bool {
         !identifier.isEmpty && identifier != "." && identifier != ".."
-            && identifier.utf8.allSatisfy { byte in
-                (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte)
-                    || byte == 45 || byte == 46
-            }
+            && !identifier.contains("/") && !identifier.contains("\0")
     }
 
     private func makeApp(at url: URL, readOnly: Bool) -> InstalledApp? {
-        guard let bundle = Bundle(url: url), let identity = Self.fileIdentity(at: url),
-              let info = bundle.infoDictionary
+        guard Self.isDirectPath(url), let identity = Self.fileIdentity(at: url),
+              let bundle = Bundle(url: url),
+              let info = bundle.infoDictionary, !info.isEmpty
         else { return nil }
 
         let name = (bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
@@ -238,9 +345,12 @@ struct AppScanner: Sendable {
         let isSelf = path == Bundle.main.bundleURL.resolvingSymlinksInPath().path
         let isProtected = readOnly || url.path.hasPrefix("/System/") || isSelf
 
+        let version = (bundle.localizedInfoDictionary?["CFBundleShortVersionString"] as? String)
+            ?? (info["CFBundleShortVersionString"] as? String)
         return InstalledApp(id: path, url: url, name: name, bundleIdentifier: bundle.bundleIdentifier,
                             identity: identity, lastOpened: lastOpened, isProtected: isProtected,
-                            vendorUninstaller: isProtected ? nil : vendorUninstaller(for: url, named: name))
+                            vendorUninstaller: isProtected ? nil : vendorUninstaller(for: url, named: name),
+                            version: version?.isEmpty == false ? version : nil)
     }
 
     private func vendorUninstaller(for appURL: URL, named name: String) -> URL? {
@@ -253,9 +363,29 @@ struct AppScanner: Sendable {
         if parent.lastPathComponent == stem || parent.lastPathComponent == name {
             names += ["Uninstall", "Uninstaller"]
         }
-        return names.lazy.map { parent.appendingPathComponent($0).appendingPathExtension("app") }
-            .first { $0.path != appURL.path && Self.isDirectPath($0)
-                && Self.fileIdentity(at: $0) != nil && Bundle(url: $0)?.infoDictionary != nil }
+        if let sibling = names.lazy.map({ parent.appendingPathComponent($0).appendingPathExtension("app") })
+            .first(where: { Self.isValidUninstaller($0, excluding: appURL) }) {
+            return sibling
+        }
+        // Some vendors ship the uninstaller inside the app bundle.
+        let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: contents.path) else { return nil }
+        return entries.sorted().lazy
+            .filter { $0.lowercased().contains("uninstall") && $0.hasSuffix(".app") }
+            .map { contents.appendingPathComponent($0) }
+            .first { Self.isValidUninstaller($0, excluding: appURL) }
+    }
+
+    // Deliberately avoids Bundle(url:) — discovery may resolve the same path
+    // concurrently as a candidate, and concurrent Bundle inits race in Launch Services.
+    private static func isValidUninstaller(_ url: URL, excluding appURL: URL) -> Bool {
+        guard url.path != appURL.path, isDirectPath(url), fileIdentity(at: url) != nil else { return false }
+        let plist = url.appendingPathComponent("Contents/Info.plist")
+        guard let data = FileManager.default.contents(atPath: plist.path),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              info["CFBundleIdentifier"] is String
+        else { return false }
+        return true
     }
 }
 
@@ -277,10 +407,15 @@ private struct DiskMeasurement {
         guard type == mode_t(S_IFDIR) else { return .unavailable }
 
         var complete = true
+        var hasOtherFailure = false
         guard let contents = FileManager.default.enumerator(
             at: url, includingPropertiesForKeys: nil, options: [],
-            errorHandler: { _, _ in
+            errorHandler: { failedURL, error in
                 complete = false
+                let error = error as NSError
+                let isPermissionError = (error.domain == NSPOSIXErrorDomain && [Int(EACCES), Int(EPERM)].contains(error.code))
+                    || (error.domain == NSCocoaErrorDomain && error.code == CocoaError.fileReadNoPermission.rawValue)
+                if failedURL.path == url.path || !isPermissionError { hasOtherFailure = true }
                 return true
             }
         ) else { return .unavailable }
@@ -291,17 +426,19 @@ private struct DiskMeasurement {
             var info = stat()
             guard lstat(child.path, &info) == 0 else {
                 complete = false
+                if errno != EACCES && errno != EPERM { hasOtherFailure = true }
                 continue
             }
             let childType = info.st_mode & mode_t(S_IFMT)
             if info.st_dev != root.st_dev {
                 if childType == mode_t(S_IFDIR) { contents.skipDescendants() }
                 complete = false
+                hasOtherFailure = true
             } else if childType == mode_t(S_IFREG) {
                 bytes += measureFile(info)
             }
         }
-        return DiskUsage(bytes: bytes, isComplete: complete)
+        return DiskUsage(bytes: bytes, isComplete: complete, hasOnlyUnreadableChildren: !complete && !hasOtherFailure)
     }
 
     private mutating func measureFile(_ info: stat) -> Int64 {

@@ -1,26 +1,195 @@
 import AppKit
+import Foundation
 import Observation
 
-struct AppRow: Identifiable {
-    var id: String { app.id }
-    var name: String { app.name }
-    var lastOpened: Date? {
-        guard let observedLaunch else { return app.lastOpened }
-        return max(observedLaunch, app.lastOpened ?? .distantPast)
+func lastOpenedLabel(_ date: Date, now: Date = Date()) -> String {
+    let seconds = now.timeIntervalSince(date)
+    switch seconds {
+    case ..<0: return date.formatted(date: .abbreviated, time: .omitted)
+    case ..<60: return "Just now"
+    case ..<3_600: return countLabel(Int(seconds / 60), "min")
+    case ..<86_400: return countLabel(Int(seconds / 3_600), "hr")
+    case ..<604_800: return countLabel(Int(seconds / 86_400), "day")
+    default: return date.formatted(date: .abbreviated, time: .omitted)
     }
-    var lastOpenedSortValue: Date { lastOpened ?? .distantPast }
-    var totalSortValue: Int64 { footprint?.totalBytes ?? 0 }
+}
 
+private func countLabel(_ count: Int, _ unit: String) -> String {
+    "\(count) \(unit)\(count == 1 ? "" : "s") ago"
+}
+
+/// Whether an app matches a search term. Matches the display name, the bundle
+/// identifier and the install path, so "utili" finds everything under
+/// /Applications/Utilities.
+func appMatchesSearchTerm(_ app: InstalledApp, _ term: String, homePath: String = FileManager.default.homeDirectoryForCurrentUser.path) -> Bool {
+    let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return true }
+    return app.name.localizedStandardContains(trimmed)
+        || app.bundleIdentifier?.localizedStandardContains(trimmed) == true
+        || app.url.path.localizedStandardContains(trimmed)
+        || displayedPath(app.url, homePath: homePath).localizedStandardContains(trimmed)
+}
+
+/// Caches the bundle icons the table renders.
+///
+/// `NSWorkspace.icon(forFile:)` is synchronous and is called once per cell render, so
+/// without a cache every observable change to the scan re-resolves the icon of every
+/// visible row.
+@MainActor
+enum IconCache {
+    private static let storage: NSCache<NSURL, NSImage> = {
+        let cache = NSCache<NSURL, NSImage>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    static func icon(for url: URL) -> NSImage {
+        let key = url as NSURL
+        if let cached = storage.object(forKey: key) { return cached }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        storage.setObject(icon, forKey: key)
+        return icon
+    }
+
+    static func clear() {
+        storage.removeAllObjects()
+    }
+}
+
+/// A row the table renders.
+///
+/// This is a class rather than a struct so that completing one app's measurement
+/// invalidates only that row. With a struct inside `AppModel.rows`, writing
+/// `rows[index].footprint` mutates the whole array, and SwiftUI rebuilds every cell —
+/// including re-resolving every app icon — for each of the ~30 measurements in a scan.
+@Observable
+final class AppRow: Identifiable {
+    let id: String
     let app: InstalledApp
+
     var observedLaunch: Date?
     var footprint: AppFootprint?
     var hasOtherInstallations = false
+
+    init(app: InstalledApp, observedLaunch: Date?, hasOtherInstallations: Bool) {
+        self.id = app.id
+        self.app = app
+        self.observedLaunch = observedLaunch
+        self.hasOtherInstallations = hasOtherInstallations
+    }
+
+    var name: String { app.name }
+
+    var lastOpened: Date? {
+        let creation = Date(timeIntervalSince1970: Double(app.identity.createdSeconds))
+        let spotlight = app.lastOpened.flatMap { $0 >= creation ? $0 : nil }
+        guard let observedLaunch else { return spotlight }
+        return max(observedLaunch, spotlight ?? .distantPast)
+    }
+
+    var lastOpenedSortValue: Date { lastOpened ?? .distantPast }
+    var totalSortValue: Int64 { footprint?.totalBytes ?? 0 }
 }
 
-struct RemovalNotice: Identifiable {
-    let id = UUID()
-    let title: String
-    let message: String
+/// Which related items move to the Trash along with an app.
+///
+/// Kept as a plain value type so the selection rules can be tested without a view.
+/// An item is selected when it can be removed, the row allows related removal at all
+/// (a duplicate install or a protected app never does), and either the user checked it
+/// or the user has never decided and its category is selected by default.
+struct RelatedSelection {
+    var allowsRelatedRemoval: Bool
+    var items: [RelatedItem]
+    var checked: Set<String>
+    var unchecked: Set<String>
+    var partialApprovals: Set<String>
+
+    init(allowsRelatedRemoval: Bool, items: [RelatedItem],
+         checked: Set<String> = [], unchecked: Set<String> = [], partialApprovals: Set<String> = []) {
+        self.allowsRelatedRemoval = allowsRelatedRemoval
+        self.items = items
+        self.checked = checked
+        self.unchecked = unchecked
+        self.partialApprovals = partialApprovals
+    }
+
+    var selectedIDs: Set<String> {
+        guard allowsRelatedRemoval else { return [] }
+        return Set(items.filter { item in
+            guard item.canRemove else { return false }
+            if item.requiresExplicitSelection { return partialApprovals.contains(item.id) }
+            return checked.contains(item.id) || (!unchecked.contains(item.id) && item.category.selectedByDefault)
+        }.map(\.id))
+    }
+
+    var selectedBytes: Int64 {
+        let selected = selectedIDs
+        return items.filter { selected.contains($0.id) }.reduce(0) { $0 + $1.usage.bytes }
+    }
+
+    /// Whether every selected item was measured completely.
+    var isComplete: Bool {
+        let selected = selectedIDs
+        return items.filter { selected.contains($0.id) }.allSatisfy(\.usage.isComplete)
+    }
+
+    func selecting(_ item: RelatedItem) -> RelatedSelection {
+        var copy = self
+        if item.requiresExplicitSelection {
+            copy.partialApprovals.insert(item.id)
+        } else {
+            copy.checked.insert(item.id)
+            copy.unchecked.remove(item.id)
+        }
+        return copy
+    }
+
+    func deselecting(_ item: RelatedItem) -> RelatedSelection {
+        var copy = self
+        copy.checked.remove(item.id)
+        copy.unchecked.insert(item.id)
+        copy.partialApprovals.remove(item.id)
+        return copy
+    }
+
+    func selectingAll() -> RelatedSelection {
+        var copy = self
+        for item in items where item.canRemove && !item.requiresExplicitSelection {
+            copy.checked.insert(item.id)
+            copy.unchecked.remove(item.id)
+        }
+        return copy
+    }
+
+    func selectingNone() -> RelatedSelection {
+        var copy = self
+        copy.partialApprovals.removeAll()
+        for item in items {
+            copy.checked.remove(item.id)
+            copy.unchecked.insert(item.id)
+        }
+        return copy
+    }
+}
+
+enum AppFilter: String, CaseIterable, Sendable, Identifiable {
+    case all
+    case removable
+    case relatedFiles
+    case running
+    case protectedApps
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: "All Apps"
+        case .removable: "Removable"
+        case .relatedFiles: "Has Related Files"
+        case .running: "Running"
+        case .protectedApps: "Protected"
+        }
+    }
 }
 
 /// What the last removal actually did, so the app can close the loop.
@@ -45,11 +214,21 @@ struct RemovalReceipt: Identifiable {
     }
 }
 
+struct RemovalNotice: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+}
+
 @MainActor @Observable
 final class AppModel {
     private(set) var rows: [AppRow] = []
     private(set) var isScanning = false
     private(set) var completedScans = 0
+    private(set) var incompleteLocations: [URL] = []
+    private(set) var hasCompleteDiscovery = false
+    private(set) var frozenRowRanks: [String: Int]?
+    var sortOrder = [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)]
     private(set) var removingName: String?
     private(set) var runningPaths: Set<String> = []
     private(set) var status: String?
@@ -60,11 +239,53 @@ final class AppModel {
 
     @ObservationIgnored private let scanner = AppScanner.standard
     @ObservationIgnored private var scanTask: Task<Void, Never>?
+    @ObservationIgnored private var scanGeneration = UUID()
     @ObservationIgnored private var didStart = false
     @ObservationIgnored private var includeContainers = false
     @ObservationIgnored private var observedLaunches = UserDefaults.standard.object(forKey: "observedLaunches") as? [String: Double] ?? [:]
 
     var selectedRow: AppRow? { rows.first { $0.id == selection } }
+
+    static func row(_ row: AppRow, matches filter: AppFilter, isRunning: Bool) -> Bool {
+        switch filter {
+        case .all:
+            return true
+        case .removable:
+            return !row.app.isProtected
+        case .relatedFiles:
+            return !row.app.isProtected && row.footprint?.relatedItems.isEmpty == false
+        case .running:
+            return isRunning
+        case .protectedApps:
+            return row.app.isProtected
+        }
+    }
+
+    var orderedRows: [AppRow] {
+        let ranks = frozenRowRanks
+        return rows.sorted { left, right in
+            if let ranks {
+                let leftRank = ranks[left.id] ?? Int.max
+                let rightRank = ranks[right.id] ?? Int.max
+                if leftRank != rightRank { return leftRank < rightRank }
+            } else {
+                for comparator in sortOrder {
+                    if comparator.keyPath == \AppRow.lastOpenedSortValue,
+                       (left.lastOpened == nil) != (right.lastOpened == nil) {
+                        return left.lastOpened != nil
+                    }
+                    if comparator.keyPath == \AppRow.totalSortValue,
+                       (left.footprint == nil) != (right.footprint == nil) {
+                        return left.footprint != nil
+                    }
+                    let order = comparator.compare(left, right)
+                    if order != .orderedSame { return order == .orderedAscending }
+                }
+            }
+            let nameOrder = left.name.localizedStandardCompare(right.name)
+            return nameOrder == .orderedSame ? left.id < right.id : nameOrder == .orderedAscending
+        }
+    }
 
     func start() {
         guard !didStart else { return }
@@ -73,29 +294,33 @@ final class AppModel {
         refresh()
     }
 
-    /// Drops the last removal's receipt. Called when the user starts something new;
-    /// a refresh triggered *by* a removal must keep it, or the receipt would be wiped
-    /// the instant it appeared.
-    func clearReceipt() {
-        receipt = nil
-    }
-
-    func refresh(includingContainers: Bool? = nil) {
+    func refresh(includingContainers: Bool? = nil, preservingStatus: Bool = false) {
         guard removingName == nil, pendingPlan == nil else { return }
         if let includingContainers { includeContainers = includingContainers }
         scanTask?.cancel()
+        let generation = UUID()
+        scanGeneration = generation
+        frozenRowRanks = Dictionary(uniqueKeysWithValues: orderedRows.enumerated().map { ($0.element.id, $0.offset) })
         isScanning = true
         completedScans = 0
+        if !preservingStatus { status = nil }
         refreshRunningApps()
         let scanner = scanner
         let includeContainers = includeContainers
+        IconCache.clear()
 
         scanTask = Task {
-            let apps = await withTaskGroup(of: [InstalledApp].self) { group in
-                group.addTask { scanner.discover() }
-                return await group.next() ?? []
+            defer {
+                if scanGeneration == generation {
+                    isScanning = false
+                    frozenRowRanks = nil
+                }
             }
-            guard !Task.isCancelled else { return }
+            let discovery = await ScanCoordinator.discover(scanner)
+            guard !Task.isCancelled, scanGeneration == generation else { return }
+            let apps = discovery.apps
+            incompleteLocations = discovery.incompleteLocations
+            hasCompleteDiscovery = incompleteLocations.isEmpty
 
             let counts = apps.reduce(into: [String: Int]()) { counts, app in
                 if let identifier = app.bundleIdentifier {
@@ -107,34 +332,30 @@ final class AppModel {
                 return AppRow(app: app, observedLaunch: observedLaunch(for: app), hasOtherInstallations: copies > 1)
             }
             refreshRunningApps()
+            if hasCompleteDiscovery { pruneObservedLaunches() }
             if !rows.contains(where: { $0.id == selection }) {
                 selection = nil
             }
 
-            await withTaskGroup(of: (Int, AppFootprint).self) { group in
-                var remaining = apps.enumerated().makeIterator()
-                for _ in 0..<min(3, apps.count) {
-                    if let (index, app) = remaining.next() {
-                        group.addTask { (index, scanner.measure(app, includingContainers: includeContainers)) }
-                    }
-                }
-
-                for await (index, footprint) in group {
-                    guard !Task.isCancelled else {
-                        group.cancelAll()
-                        return
-                    }
+            let order = ScanCoordinator.measurementOrder(count: apps.count,
+                                                        preferring: apps.firstIndex { $0.id == selection })
+            await ScanCoordinator.measure(scanner, apps: apps, order: order, includingContainers: includeContainers) {
+                updates in
+                guard scanGeneration == generation else { return }
+                for (index, footprint) in updates {
                     rows[index].footprint = footprint
-                    completedScans += 1
-                    if let (index, app) = remaining.next() {
-                        group.addTask { (index, scanner.measure(app, includingContainers: includeContainers)) }
-                    }
                 }
+                completedScans += updates.count
             }
-
-            guard !Task.isCancelled else { return }
-            isScanning = false
         }
+    }
+
+    private func pruneObservedLaunches() {
+        let installed = Set(rows.map(\.id)).union(runningPaths)
+        let pruned = observedLaunches.filter { installed.contains($0.key) }
+        guard pruned.count != observedLaunches.count else { return }
+        observedLaunches = pruned
+        UserDefaults.standard.set(pruned, forKey: "observedLaunches")
     }
 
     func refreshRunningApps() {
@@ -154,10 +375,10 @@ final class AppModel {
         guard didChange else { return }
 
         UserDefaults.standard.set(observedLaunches, forKey: "observedLaunches")
-        for index in rows.indices {
-            let date = observedLaunch(for: rows[index].app)
-            if rows[index].observedLaunch != date {
-                rows[index].observedLaunch = date
+        for row in rows {
+            let date = observedLaunch(for: row.app)
+            if row.observedLaunch != date {
+                row.observedLaunch = date
             }
         }
     }
@@ -174,23 +395,31 @@ final class AppModel {
     }
 
     func prepareRemoval(for row: AppRow, relatedIDs: Set<String>) {
-        guard !row.app.isProtected, removingName == nil, !isRunning(row.app) else { return }
-        receipt = nil
-        let related = row.hasOtherInstallations ? [] : (row.footprint?.relatedItems ?? []).filter {
+        guard removingName == nil, pendingPlan == nil,
+              let current = rows.first(where: { $0.id == row.id && $0.app.identity == row.app.identity }),
+              !current.app.isProtected, !isRunning(current.app)
+        else { return }
+        let related = current.hasOtherInstallations || !hasCompleteDiscovery ? [] : (current.footprint?.relatedItems ?? []).filter {
             relatedIDs.contains($0.id) && $0.canRemove
         }
-        pendingPlan = RemovalPlan(app: row.app, relatedItems: related,
-                                bundleUsage: row.footprint?.bundle)
+        receipt = nil
+        pendingPlan = RemovalPlan(app: current.app, relatedItems: related, bundleUsage: current.footprint?.bundle)
     }
 
     func confirmRemoval(_ plan: RemovalPlan) {
         guard pendingPlan?.id == plan.id, removingName == nil else { return }
         pendingPlan = nil
+        if !plan.relatedItems.isEmpty, !hasCompleteDiscovery {
+            notice = RemovalNotice(title: "App discovery is incomplete",
+                                   message: "Scan all app locations again before removing related files.")
+            return
+        }
 
         let app = plan.app
         let activeApps = NSWorkspace.shared.runningApplications
         let isInUse = activeApps.contains { active in
-            if active.bundleURL?.resolvingSymlinksInPath().path == app.id { return true }
+            if let path = active.bundleURL?.resolvingSymlinksInPath().path,
+               path == app.id || path.hasPrefix(app.id + "/") { return true }
             guard let identifier = app.bundleIdentifier else { return false }
             return active.bundleIdentifier?.caseInsensitiveCompare(identifier) == .orderedSame
                 && (active.bundleURL == nil || !plan.relatedItems.isEmpty)
@@ -202,11 +431,14 @@ final class AppModel {
             return
         }
 
-        let icon = NSWorkspace.shared.icon(forFile: app.url.path)
+        let icon = IconCache.icon(for: app.url)
+        let canUpdateRowsLocally = hasCompleteDiscovery && !isScanning
         removingName = app.name
         status = nil
+        scanGeneration = UUID()
         scanTask?.cancel()
         isScanning = false
+        frozenRowRanks = nil
 
         Task {
             let result = await withTaskGroup(of: RemovalResult.self) { group in
@@ -215,26 +447,80 @@ final class AppModel {
             }
             removingName = nil
             if let result {
-                let movedRelated = max(0, result.moved.count - 1)
-                if !result.problems.isEmpty && result.moved.isEmpty {
-                    let title = result.moved.isEmpty ? "Couldn’t move \(app.name) to Trash" : "Some files couldn’t be moved"
-                    notice = RemovalNotice(title: title, message: result.problems.joined(separator: "\n\n"))
-                }
-                if !result.moved.isEmpty {
-                    status = nil
-                    receipt = RemovalReceipt(appName: app.name,
-                                              icon: icon,
+                if result.moved.contains(app.url) {
+                    let failures = result.problems + (result.wasCancelled ? ["Removal was canceled after some items moved."] : [])
+                    receipt = RemovalReceipt(appName: app.name, icon: icon,
                                               trashURL: result.trashed.first { $0.original == app.url }?.trash,
-                                              relatedCount: movedRelated, problems: result.problems)
+                                              relatedCount: result.moved.count - 1, problems: failures)
+                    if canUpdateRowsLocally && failures.isEmpty {
+                        removeRowsAfterSuccessfulRemoval(app)
+                        return
+                    }
+                } else if !result.problems.isEmpty {
+                    notice = RemovalNotice(title: "Couldn’t move \(app.name) to Trash",
+                                           message: result.problems.joined(separator: "\\n\\n"))
                 } else if result.wasCancelled {
                     status = "Removal canceled."
                 }
             }
-            refresh()
+            refresh(preservingStatus: true)
         }
     }
 
-    /// Reveals a file in Finder without opening it.
+    private func removeRowsAfterSuccessfulRemoval(_ app: InstalledApp) {
+        Self.removeRow(app, from: &rows)
+        if selection == app.id { selection = nil }
+        completedScans = rows.count
+        refreshRunningApps()
+        pruneObservedLaunches()
+    }
+
+    static func removeRow(_ app: InstalledApp, from rows: inout [AppRow]) {
+        rows.removeAll { $0.id == app.id }
+        guard let identifier = app.bundleIdentifier?.lowercased() else { return }
+        let remaining = rows.filter { $0.app.bundleIdentifier?.lowercased() == identifier }
+        for row in remaining { row.hasOtherInstallations = remaining.count > 1 }
+    }
+
+    func open(_ app: InstalledApp) {
+        guard removingName == nil else { return }
+        if !NSWorkspace.shared.open(app.url) {
+            notice = RemovalNotice(title: "Couldn’t open \(app.name)", message: app.url.path)
+        }
+    }
+
+    func copyPath(_ app: InstalledApp) {
+        guard removingName == nil else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(app.url.path, forType: .string)
+    }
+
+    func quit(_ app: InstalledApp) {
+        guard removingName == nil, !app.isProtected else { return }
+        Task {
+            if !(await quitExactCopy(app)) {
+                notice = RemovalNotice(title: "Couldn’t quit \(app.name)",
+                                       message: "\(app.name) is still running. Quit it manually, then try again.")
+            }
+        }
+    }
+
+    func quitExactCopy(_ app: InstalledApp) async -> Bool {
+        guard removingName == nil, !app.isProtected else { return false }
+        let matches = NSWorkspace.shared.runningApplications.filter {
+            $0.bundleURL?.resolvingSymlinksInPath().path == app.id
+        }
+        matches.forEach { $0.terminate() }
+        for _ in 0..<16 {
+            refreshRunningApps()
+            if !isRunning(app) { return true }
+            do { try await Task.sleep(for: .milliseconds(250)) }
+            catch { return false }
+        }
+        refreshRunningApps()
+        return !isRunning(app)
+    }
+
     func reveal(_ url: URL) {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
@@ -257,6 +543,50 @@ final class AppModel {
         guard let url = row.app.vendorUninstaller else { return }
         if !NSWorkspace.shared.open(url) {
             notice = RemovalNotice(title: "Couldn’t open the uninstaller", message: url.path)
+        }
+    }
+}
+
+enum ScanCoordinator {
+    static func discover(_ scanner: AppScanner) async -> AppDiscovery {
+        let work = Task.detached(priority: .userInitiated) { await scanner.discoverConcurrently() }
+        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+    }
+
+    static func measurementOrder(count: Int, preferring index: Int?) -> [Int] {
+        guard let index, (0..<count).contains(index) else { return Array(0..<count) }
+        return [index] + (0..<count).filter { $0 != index }
+    }
+
+    static func measure(
+        _ scanner: AppScanner,
+        apps: [InstalledApp],
+        order: [Int],
+        includingContainers: Bool,
+        publish: @MainActor @Sendable ([(Int, AppFootprint)]) -> Void
+    ) async {
+        await withTaskGroup(of: (Int, AppFootprint).self) { group in
+            var remaining = order.makeIterator()
+            func enqueueNext() {
+                guard let index = remaining.next() else { return }
+                let app = apps[index]
+                group.addTask { (index, scanner.measure(app, includingContainers: includingContainers)) }
+            }
+            for _ in 0..<min(3, order.count) { enqueueNext() }
+
+            var pending: [(Int, AppFootprint)] = []
+            var lastFlush = ContinuousClock.now
+            for await result in group {
+                guard !Task.isCancelled else { return }
+                enqueueNext()
+                pending.append(result)
+                if result.0 == order.first || pending.count >= 8 || ContinuousClock.now - lastFlush >= .milliseconds(50) {
+                    await publish(pending)
+                    pending.removeAll(keepingCapacity: true)
+                    lastFlush = ContinuousClock.now
+                }
+            }
+            if !pending.isEmpty, !Task.isCancelled { await publish(pending) }
         }
     }
 }
