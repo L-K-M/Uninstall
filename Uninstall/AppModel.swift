@@ -96,14 +96,6 @@ private enum SortColumn: String {
     case lastOpened
     case name
 
-    var keyPath: PartialKeyPath<AppRow> {
-        switch self {
-        case .size: \AppRow.totalSortValue
-        case .lastOpened: \AppRow.lastOpenedSortValue
-        case .name: \AppRow.name
-        }
-    }
-
     func comparator(order: SortOrder) -> KeyPathComparator<AppRow> {
         switch self {
         case .size: KeyPathComparator(\AppRow.totalSortValue, order: order)
@@ -121,9 +113,17 @@ private enum SortColumn: String {
     }
 
     static func save(_ order: [KeyPathComparator<AppRow>]) {
-        guard let first = order.first,
-              let column = [Self.size, .lastOpened, .name].first(where: { $0.keyPath == first.keyPath })
-        else { return }
+        guard let first = order.first else { return }
+        let column: Self
+        if first.keyPath == \AppRow.totalSortValue {
+            column = .size
+        } else if first.keyPath == \AppRow.lastOpenedSortValue {
+            column = .lastOpened
+        } else if first.keyPath == \AppRow.name {
+            column = .name
+        } else {
+            return
+        }
         UserDefaults.standard.set(column.rawValue, forKey: "sortColumn")
         UserDefaults.standard.set(first.order == .reverse, forKey: "sortDescending")
     }
