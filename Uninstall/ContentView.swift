@@ -22,6 +22,7 @@ struct ContentView: View {
     // later scan are selected the same way as the ones found the first time.
     @State private var checkedByApp: [String: Set<String>] = [:]
     @State private var uncheckedByApp: [String: Set<String>] = [:]
+    @State private var partialApprovalsByApp: [String: Set<String>] = [:]
 
     @FocusState private var searchFocused: Bool
     @State private var filter: AppFilter = .all
@@ -95,6 +96,9 @@ struct ContentView: View {
             }
         }
         .task { model.start() }
+        .onChange(of: model.hasCompleteDiscovery) { _, complete in
+            if !complete { partialApprovalsByApp.removeAll() }
+        }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
             .receive(on: RunLoop.main)) { _ in
             model.refreshRunningApps()
@@ -329,7 +333,7 @@ struct ContentView: View {
         }
         if row.app.vendorUninstaller != nil {
             chips.append(AppStatusChip(title: "Vendor uninstaller", systemImage: "wrench.and.screwdriver",
-                                       explanation: "The vendor ships its own uninstaller next to the app. Click to open it.",
+                                       explanation: "The vendor ships an uninstaller for this app. Click to open it.",
                                        action: { model.openVendorUninstaller(for: row) }))
         }
         return chips
@@ -338,13 +342,8 @@ struct ContentView: View {
     // MARK: Storage
 
     private func storageCard(for footprint: AppFootprint) -> some View {
-        let relatedUsage = DiskUsage(bytes: footprint.relatedBytes,
-                                     isComplete: footprint.relatedInventoryComplete
-                                         && footprint.relatedItems.allSatisfy(\.usage.isComplete))
         let total = footprint.totalBytes
-        let appShare = total > 0 ? CGFloat(footprint.bundle.bytes) / CGFloat(total) : 0
-        let relatedShare = total > 0 ? CGFloat(footprint.relatedBytes) / CGFloat(total) : 0
-
+        let slices = storageSlices(for: footprint)
         return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Storage").font(.headline)
@@ -355,36 +354,22 @@ struct ContentView: View {
 
             if total > 0 {
                 GeometryReader { geometry in
-                    ZStack(alignment: .leading) {
-                        // The track is only visible when something is unmeasured: it is
-                        // the part of the picture we cannot size, not a zero.
-                        if !footprint.isComplete {
-                            RoundedRectangle(cornerRadius: 2).fill(Color.secondary.opacity(0.18))
-                        }
-                        HStack(spacing: 2) {
-                            if appShare > 0 {
-                                segment(width: geometry.size.width * appShare, color: Color.accentColor)
-                            }
-                            if relatedShare > 0 {
-                                segment(width: geometry.size.width * relatedShare,
-                                        color: Color.accentColor.opacity(0.4))
-                            }
+                    HStack(spacing: 0) {
+                        ForEach(slices.filter { $0.usage.bytes > 0 }) { slice in
+                            slice.color
+                                .frame(width: geometry.size.width * CGFloat(slice.usage.bytes) / CGFloat(total))
                         }
                     }
                 }
                 .frame(height: 8)
                 .clipShape(RoundedRectangle(cornerRadius: 4))
                 .accessibilityElement()
-                .accessibilityLabel("Storage breakdown")
-                .accessibilityValue(storageBarDescription(app: diskSize(footprint.bundle),
-                                                          related: diskSize(relatedUsage),
-                                                          unmeasured: !footprint.isComplete))
+                .accessibilityLabel("Measured storage breakdown")
+                .accessibilityValue(slices.map { "\($0.name) \(diskSize($0.usage))" }.joined(separator: ", "))
 
-                HStack(spacing: 14) {
-                    legend(Color.accentColor, "App", diskSize(footprint.bundle))
-                    legend(Color.accentColor.opacity(0.4), "Related Files", diskSize(relatedUsage))
-                    if !footprint.isComplete {
-                        legend(Color.secondary.opacity(0.18), "Unmeasured", "")
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(slices) { slice in
+                        legend(slice.color, slice.name, diskSize(slice.usage))
                     }
                 }
             }
@@ -410,15 +395,23 @@ struct ContentView: View {
         }
     }
 
-    private func storageBarDescription(app: String, related: String, unmeasured: Bool) -> String {
-        "App \(app), related files \(related)"
-            + (unmeasured ? ", plus files that could not be measured" : "")
+    private struct StorageSlice: Identifiable {
+        var id: String { name }
+        let name: String
+        let usage: DiskUsage
+        let color: Color
     }
 
-    private func segment(width: CGFloat, color: Color) -> some View {
-        RoundedRectangle(cornerRadius: 2)
-            .fill(color)
-            .frame(width: width)
+    private func storageSlices(for footprint: AppFootprint) -> [StorageSlice] {
+        let colors: [Color] = [.teal, .indigo, .orange, .purple, .mint, .pink, .cyan]
+        let related = Dictionary(grouping: footprint.relatedItems, by: \.category)
+        let app = StorageSlice(name: "App", usage: footprint.bundle, color: .accentColor)
+        return [app] + RelatedCategory.allCases.enumerated().compactMap { index, category in
+            guard let items = related[category], items.contains(where: { !$0.needsContainerScan }) else { return nil }
+            let usage = DiskUsage(bytes: items.reduce(0) { $0 + $1.usage.bytes },
+                                  isComplete: items.allSatisfy(\.usage.isComplete))
+            return StorageSlice(name: category.rawValue, usage: usage, color: colors[index % colors.count])
+        }
     }
 
     private func legend(_ color: Color, _ label: String, _ value: String) -> some View {
@@ -449,6 +442,12 @@ struct ContentView: View {
                 if !selectable.isEmpty && !selectionDisabled {
                     Button("All") { selectAll(items, in: row) }
                         .buttonStyle(.borderless)
+                    Button("Defaults") {
+                        checkedByApp[row.id] = nil
+                        uncheckedByApp[row.id] = nil
+                        partialApprovalsByApp[row.id] = nil
+                    }
+                    .buttonStyle(.borderless)
                     Button("None") { selectNone(items, in: row) }
                         .buttonStyle(.borderless)
                 }
@@ -526,6 +525,9 @@ struct ContentView: View {
             if item.needsContainerScan {
                 Button("Scan Including App Containers") { scan(includingContainers: true) }
                     .disabled(model.isScanning || model.removingName != nil)
+            } else if item.requiresExplicitSelection {
+                Text("Some contents could not be read. Select this folder explicitly to move it and its contents.")
+                    .foregroundStyle(.secondary)
             } else if let note = item.category.note {
                 Text(note)
                     .foregroundStyle(.secondary)
@@ -538,12 +540,14 @@ struct ContentView: View {
         let updated = selection(for: row).selectingAll()
         checkedByApp[row.id] = updated.checked
         uncheckedByApp[row.id] = updated.unchecked
+        partialApprovalsByApp[row.id] = updated.partialApprovals
     }
 
     private func selectNone(_ items: [RelatedItem], in row: AppRow) {
         let updated = selection(for: row).selectingNone()
         checkedByApp[row.id] = updated.checked
         uncheckedByApp[row.id] = updated.unchecked
+        partialApprovalsByApp[row.id] = updated.partialApprovals
     }
 
     // MARK: Footer
@@ -619,7 +623,8 @@ struct ContentView: View {
                             && !row.hasOtherInstallations && !row.app.isProtected,
                          items: row.footprint?.relatedItems ?? [],
                          checked: checkedByApp[row.id] ?? [],
-                         unchecked: uncheckedByApp[row.id] ?? [])
+                         unchecked: uncheckedByApp[row.id] ?? [],
+                         partialApprovals: partialApprovalsByApp[row.id] ?? [])
     }
 
     private func checkedFiles(for row: AppRow) -> Set<String> {
@@ -635,11 +640,13 @@ struct ContentView: View {
                 : selection(for: row).deselecting(item)
             checkedByApp[row.id] = updated.checked
             uncheckedByApp[row.id] = updated.unchecked
+            partialApprovalsByApp[row.id] = updated.partialApprovals
         }
     }
 
     private func scan(includingContainers: Bool) {
         guard model.pendingPlan == nil, model.removingName == nil else { return }
+        partialApprovalsByApp.removeAll()
         model.refresh(includingContainers: includingContainers)
     }
 

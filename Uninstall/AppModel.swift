@@ -102,36 +102,45 @@ struct RelatedSelection {
     var items: [RelatedItem]
     var checked: Set<String>
     var unchecked: Set<String>
+    var partialApprovals: Set<String>
 
     init(allowsRelatedRemoval: Bool, items: [RelatedItem],
-         checked: Set<String> = [], unchecked: Set<String> = []) {
+         checked: Set<String> = [], unchecked: Set<String> = [], partialApprovals: Set<String> = []) {
         self.allowsRelatedRemoval = allowsRelatedRemoval
         self.items = items
         self.checked = checked
         self.unchecked = unchecked
+        self.partialApprovals = partialApprovals
     }
 
     var selectedIDs: Set<String> {
         guard allowsRelatedRemoval else { return [] }
         return Set(items.filter { item in
-            item.canRemove && (checked.contains(item.id)
-                || (!unchecked.contains(item.id) && item.category.selectedByDefault))
+            guard item.canRemove else { return false }
+            if item.requiresExplicitSelection { return partialApprovals.contains(item.id) }
+            return checked.contains(item.id) || (!unchecked.contains(item.id) && item.category.selectedByDefault)
         }.map(\.id))
     }
 
     var selectedBytes: Int64 {
-        items.filter { selectedIDs.contains($0.id) }.reduce(0) { $0 + $1.usage.bytes }
+        let selected = selectedIDs
+        return items.filter { selected.contains($0.id) }.reduce(0) { $0 + $1.usage.bytes }
     }
 
     /// Whether every selected item was measured completely.
     var isComplete: Bool {
-        items.filter { selectedIDs.contains($0.id) }.allSatisfy(\.usage.isComplete)
+        let selected = selectedIDs
+        return items.filter { selected.contains($0.id) }.allSatisfy(\.usage.isComplete)
     }
 
     func selecting(_ item: RelatedItem) -> RelatedSelection {
         var copy = self
-        copy.checked.insert(item.id)
-        copy.unchecked.remove(item.id)
+        if item.requiresExplicitSelection {
+            copy.partialApprovals.insert(item.id)
+        } else {
+            copy.checked.insert(item.id)
+            copy.unchecked.remove(item.id)
+        }
         return copy
     }
 
@@ -139,12 +148,13 @@ struct RelatedSelection {
         var copy = self
         copy.checked.remove(item.id)
         copy.unchecked.insert(item.id)
+        copy.partialApprovals.remove(item.id)
         return copy
     }
 
     func selectingAll() -> RelatedSelection {
         var copy = self
-        for item in items where item.canRemove {
+        for item in items where item.canRemove && !item.requiresExplicitSelection {
             copy.checked.insert(item.id)
             copy.unchecked.remove(item.id)
         }
@@ -153,6 +163,7 @@ struct RelatedSelection {
 
     func selectingNone() -> RelatedSelection {
         var copy = self
+        copy.partialApprovals.removeAll()
         for item in items {
             copy.checked.remove(item.id)
             copy.unchecked.insert(item.id)
