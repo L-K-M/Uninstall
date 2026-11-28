@@ -10,6 +10,7 @@ extension Notification.Name {
 
     /// Rescans including app containers.
     static let uninstallScanIncludingContainers = Notification.Name("UninstallScanIncludingContainers")
+    static let uninstallShowHistory = Notification.Name("UninstallShowHistory")
     static let uninstallExportList = Notification.Name("UninstallExportList")
 }
 
@@ -41,6 +42,10 @@ struct UninstallApp: App {
                 .keyboardShortcut("f", modifiers: .command)
             }
             CommandGroup(after: .toolbar) {
+                Button("Removal History…") {
+                    NotificationCenter.default.post(name: .uninstallShowHistory, object: nil)
+                }
+                Divider()
                 Button("Scan Again") {
                     NotificationCenter.default.post(name: .uninstallScanAgain, object: nil)
                 }

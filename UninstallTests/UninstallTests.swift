@@ -676,6 +676,65 @@ final class UninstallTests: XCTestCase {
         XCTAssertFalse(result.problems.isEmpty)
     }
 
+    func testPutBackRestoresTheVerifiedItem() throws {
+        let (record, trashDirectory) = try makeRecoveryRecord()
+        try TrashRecovery.putBack(record, trashDirectory: { _ in trashDirectory })
+        XCTAssertEqual(AppScanner.fileIdentity(at: record.original), record.itemIdentity)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.trash.path))
+    }
+
+    func testPutBackRefusesOccupiedPathsAndAnItemSwappedInTrash() throws {
+        let (record, trashDirectory) = try makeRecoveryRecord()
+        try makeFile(at: record.original)
+        let occupant = try XCTUnwrap(AppScanner.fileIdentity(at: record.original))
+        XCTAssertThrowsError(try TrashRecovery.putBack(record, trashDirectory: { _ in trashDirectory }))
+        XCTAssertEqual(AppScanner.fileIdentity(at: record.original), occupant)
+        XCTAssertEqual(AppScanner.fileIdentity(at: record.trash), record.itemIdentity)
+
+        try FileManager.default.removeItem(at: record.original)
+        try FileManager.default.moveItem(at: record.trash, to: trashDirectory.appendingPathComponent("old"))
+        try makeFile(at: record.trash)
+        XCTAssertThrowsError(try TrashRecovery.putBack(record, trashDirectory: { _ in trashDirectory }))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.original.path))
+    }
+
+    func testPutBackRefusesAReplacementOriginalParent() throws {
+        let (record, trashDirectory) = try makeRecoveryRecord()
+        let parent = record.original.deletingLastPathComponent()
+        try FileManager.default.moveItem(at: parent, to: parent.appendingPathExtension("old"))
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try TrashRecovery.putBack(record, trashDirectory: { _ in trashDirectory }))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.original.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: record.trash.path))
+    }
+
+    func testPutBackRefusesUnrecognizedTrashAndReportsDestinationPermissionErrors() throws {
+        let (record, trashDirectory) = try makeRecoveryRecord()
+        let other = trashDirectory.appendingPathComponent("Different Trash", isDirectory: true)
+        XCTAssertThrowsError(try TrashRecovery.putBack(record, trashDirectory: { _ in other }))
+
+        let parent = record.original.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: parent.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
+        XCTAssertThrowsError(try TrashRecovery.putBack(record, trashDirectory: { _ in trashDirectory }))
+        XCTAssertEqual(AppScanner.fileIdentity(at: record.trash), record.itemIdentity)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.original.path))
+    }
+
+    private func makeRecoveryRecord() throws -> (TrashRecoveryRecord, URL) {
+        let parent = root.appendingPathComponent("Original", isDirectory: true)
+        let trashDirectory = root.appendingPathComponent("Fixture Trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: trashDirectory, withIntermediateDirectories: true)
+        let original = parent.appendingPathComponent("Save.txt")
+        let trash = trashDirectory.appendingPathComponent("Save copy.txt")
+        try makeFile(at: original)
+        let identity = try XCTUnwrap(AppScanner.fileIdentity(at: original))
+        let location = try XCTUnwrap(TrashRecovery.capture(original, identity: identity))
+        try FileManager.default.moveItem(at: original, to: trash)
+        let record = try XCTUnwrap(TrashRecovery.record(location, trash: trash, trashDirectory: { _ in trashDirectory }))
+        return (record, trashDirectory)
+    }
+
     func testCSVQuotesSeparatorsAndPreventsFormulaInterpretation() {
         XCTAssertEqual(csvTextField("Editor, \"Pro\"\n2026"), "\"Editor, \"\"Pro\"\"\n2026\"")
         XCTAssertEqual(csvTextField("  =1+1"), "\"'  =1+1\"")

@@ -4,53 +4,7 @@ Actionable follow-up work from source, test, runtime, accessibility and filesyst
 
 Baseline measurements from 2026-11-27 on one Mac: 92 apps were discovered in about 0.15 s; warm-cache serial measurement of all apps took about 4 s, with Xcode alone contributing about 3 s; the first cold application scan consumed roughly 25 s of CPU. Treat those as directional data, not universal targets.
 
-Shipped in this pass and already merged or under review (see *In flight* for the pull requests): a real app icon and asset catalog; per-row observation, icon caching, batched scan updates, selected-app-first measurement and a stable list order while measuring; a restructured detail pane with status chips, a storage bar and Select All/None; path search with ⌘F and relative last-opened dates; and a post-removal receipt with Open Trash and Reveal in Finder pointing at the Trash.
-
-## In flight
-
-These bounded fixes have open pull requests and should not be duplicated. Remove this section and any completed entries after the PRs are merged or closed:
-
-- PR #4: allow verified related files to be removed even when recursive measurement is incomplete.
-- PR #10: update the removed row locally after successful removal instead of immediately rescanning everything.
-- PR #12: show per-item and total selected sizes in the removal confirmation.
-- PR #13: batch scan-measurement updates to reduce table churn.
-- PR #16: add Command-F search focus, path search, clear search, and preserve selection while filtering.
-- PR #17: prevent the XCTest host application from scanning the real host system during unit tests.
-- PR #20 (core hardening and performance, this pass): parallel per-app metadata resolution in discovery (Spotlight last-used lookup was serial), adaptive footprint-measurement concurrency (4-8 by cores instead of fixed 3), scan-token guard so a cancelled scan cannot leave `isScanning` stuck, status message cleared on refresh, persisted `observedLaunches` pruned to known apps, running helpers whose bundle URL is inside the app bundle count as in-use, vendor uninstallers bundled in `Contents/` detected (validated via `Info.plist`, avoiding a Launch Services race with concurrent `Bundle(url:)`). CI green; GLM review completed with no findings. Overlaps PR #5/#8 (concurrency, off-main work) — reconcile on merge.
-- PR #27 (UI overhaul, batch removal, undo, this pass): NavigationSplitView shell, segmented persisted sort picker with direction toggle, search field with clear button and path matching, row badges (running/protected/duplicate/vendor-uninstaller/not-opened-in-a-year), detail identity header with version and bundle ID, colored storage breakdown bar with legend, related files grouped by category with per-category master toggles and Select All/None/Defaults, multi-select batch removal sheet with total reclaimable size, quit-and-remove for running apps, Trash-location capture per moved item with status-bar Undo and a bounded persisted removal history plus lifetime total in About, row context menu (Reveal in Finder, Copy Name, Copy Path, Open Vendor Uninstaller, Remove Selected), CSV export via save panel, menu commands (Cmd+R, Cmd+Shift+R, Cmd+F, Cmd+E, Delete, About), generated `AppIcon` asset catalog, About panel, background actor icon cache (`AppIconCache`) instead of synchronous `NSWorkspace.icon(forFile:)` in row bodies. CI green; GLM review completed with no findings. Overlaps PRs #8, #11, #14, #18, #19, #23, #25 — reconcile on merge.
-
-Overlapping work from another pass at this review (open PRs, reconcile on merge rather than duplicating):
-
-- PR #8: discovery/measurement off the main actor, stable row order while measuring, icon cache, selected app first, local row removal after a move.
-- PR #19: storage breakdown bar with accessible summary, relative last-opened dates, running/duplicate/protected badges, related-file select all/none and sizes, confirmation item count/total bytes, Reveal in Finder.
-- PR #22: opt-in launch agents, preference panes, plug-ins and diagnostics categories; non-allowlist bundle-identifier path check; unexpected `lstat` errno marks the inventory incomplete.
-
-Additional open pull requests from this review pass (also reconcile on merge):
-
-- PR #5: measurement concurrency 3→4, selected app measured first, name order held while size/last-opened sorts would churn rows, and cached workspace icons.
-- PR #7: accept valid bundle-ID characters beyond `[A-Za-z0-9.-]`; treat every `lstat` failure except ENOENT as an unremovable unavailable item instead of silence.
-- PR #11: explicit Move to Trash / App Only actions, Select All/None for related files, pre-review selected-size caption, item-count/size summary in the sheet, and a post-removal banner with Open Trash.
-- PR #14: allocation bar with App/Selected/Other legend, risk-grouped related files, and checkbox labels using the path's last component.
-- PR #18: filter menu (All/Removable/Has Related Files/Running/Protected), running dot, path search, and a detail-pane Reveal in Finder button.
-- PR #23: real app icon asset catalog with a continuous-curvature squircle, four-stop gradient, depth effects, and simplified 16/32px bin mark.
-- PR #25: Command-R / Command-Shift-R scan shortcuts, Command-F search focus, and a checkmark on the active sort item.
-
-Open pull requests from this consolidation pass, all CI green but unmerged (reconcile on merge):
-
-- PR #9: real app icon asset catalog and Resources build phase (overlaps the icon work in #23 and #27).
-- PR #15: per-item and total reclaimable sizes in the detail pane, review sheet and success status, plus honest lower-bound copy (overlaps #11, #12 and #19).
-- PR #21: exact-match leftover locations for LaunchAgents, Preferences directories, Application Scripts plists, PreferencePanes, Internet Plug-ins and Quick Look generators, with decoy and hard-link tests (overlaps #7 and #22).
-- PR #24: sentinel-based authorized-move result parsing, distinct cancellation token and name-limit-safe fallback name, with tests (addresses the administrator lifecycle bullet below).
-- PR #26: Show in Trash action that opens the Trash window and reports failure instead of failing silently (overlaps #11 and #19).
-- PR #28: row context actions for Open, Reveal in Finder, Copy Path and graceful Quit, disabled during removal and hidden for protected apps (overlaps #18, #19 and #27).
-
-Open pull requests from this pass, all CI green but unmerged (reconcile on merge):
-
-- PR #29: real app icon asset catalog wired through a new Resources build phase. `ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon` was already set but no catalog existed, so the setting was inert and the app shipped with the generic placeholder. The icon is a continuous-corner squircle with a blue gradient and a top sheen, a white bin whose two slots are punched through to the gradient behind it, and three short motion marks; the glyph is filled rather than outlined so it stays legible at 16 px. Verified at 16/32/64/128/512 px and in the Dock. Overlaps the icon work in #9, #23 and #27.
-- PR #30 (responsiveness): `AppRow` struct → `@Observable` class so one completed measurement invalidates one row instead of the whole array, which used to rebuild every cell including re-resolving every app icon; `NSCache`-backed icon cache; completions coalesced and flushed at most every 50 ms; the selected app measured first instead of waiting behind discovery order; a stable alphabetical order held while measuring with the chosen sort applied when the scan ends; status cleared on refresh; per-item selections kept across rescans with category defaults for items a later scan discovers. Verified live on 92 apps — the list stayed alphabetical and stable during the scan, then settled into Largest First.
-- PR #31 (detail pane): identity header with status chips (protected, running, duplicate install, vendor uninstaller — the vendor chip opens the vendor uninstaller, which used to be a button buried in the footer); a segmented app-vs-related storage bar with an accessibility value and an "unmeasured" track drawn only when something is unmeasured; Select All/None; per-item Reveal in Finder; a footer carrying "Selected to remove" bytes and a single prominent primary action whose label follows the selection. `RelatedSelection` extracted as a plain value type so the rules are testable, with four tests. A complete zero-byte measurement rendered as "Zero KB" and now reads "None".
-- PR #32 (search and keyboard): search matches display name, bundle ID and install path; the field moved above the list because a toolbar text field cannot become first responder on macOS; ⌘F focuses it and Escape clears it; ⌘R and ⌘⌥R rescan; the status bar reports "N of M match"; relative last-opened labels with the absolute date on hover. Menu commands mirror the model's guard so ⌘R cannot wipe checkbox curation while the review sheet is open.
-- PR #33 (receipt): post-removal receipt card with the app icon captured before the move, the moved-item count, Trash/restore copy, Open Trash, Reveal in Finder and Dismiss, with failures rendered above the summary rather than below a green tick. The Trash destination is now plumbed through — `moveToTrash` and `moveWithAuthorization` return where each item landed, `RemovalResult` carries a `MovedItem` per item, and the authorized rename script reports its destination instead of just "moved" — so Reveal in Finder shows the item in the Trash rather than the install path that no longer exists. The review sheet gained the icon, per-item sizes, item count and total, and Return as the default action.
+The PR consolidation landed the icon, discovery diagnostics and related-file guard, opt-in leftover locations, responsive scanning, storage and selection review, app filters and keyboard commands, and a factual removal receipt. Follow-up PRs from the UI overhaul added sort persistence, list export, batch review, and identity-checked Put Back.
 
 ## Correctness and safety
 

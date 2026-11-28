@@ -30,6 +30,7 @@ struct ContentView: View {
     @State private var checkedByApp: [String: Set<String>] = [:]
     @State private var uncheckedByApp: [String: Set<String>] = [:]
     @State private var partialApprovalsByApp: [String: Set<String>] = [:]
+    @State private var showingHistory = false
 
     @FocusState private var searchFocused: Bool
     @State private var filter: AppFilter = .all
@@ -140,6 +141,11 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .uninstallScanIncludingContainers)) { _ in
             scan(includingContainers: true)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .uninstallShowHistory)) { _ in
+            if model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil {
+                showingHistory = true
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .uninstallExportList)) { _ in
             exportCurrentList()
         }
@@ -159,6 +165,9 @@ struct ContentView: View {
             BatchRemovalReview(batch: batch,
                                cancel: { model.pendingBatch = nil },
                                confirm: { model.confirmBatch(batch) })
+        }
+        .sheet(isPresented: $showingHistory) {
+            TrashHistoryView(model: model)
         }
         .alert(item: $model.notice) { notice in
             Alert(title: Text(notice.title), message: Text(notice.message), dismissButton: .default(Text("OK")))
@@ -315,6 +324,8 @@ struct ContentView: View {
                 Image(systemName: "checkmark.circle")
                     .accessibilityHidden(true)
                 Text(status)
+            } else if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || filter != .all {
+                Text("\(visibleRows.count) of \(model.rows.count) match")
             } else {
                 Text("\(visibleRows.count) \(visibleRows.count == 1 ? "app" : "apps")")
             }
@@ -389,6 +400,10 @@ struct ContentView: View {
                 HStack(spacing: 8) {
                     Button("Open Trash") { model.openTrash() }
                         .controlSize(.small)
+                    if !model.recoveryRecords.isEmpty {
+                        Button("Put Back…") { showingHistory = true }
+                            .controlSize(.small)
+                    }
                     Button("Reveal in Finder") {
                         if let trashURL = receipt.trashURL {
                             model.reveal(trashURL)
@@ -774,7 +789,7 @@ struct ContentView: View {
     }
 
     private func exportCurrentList() {
-        guard model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil else { return }
+        guard model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil, !showingHistory else { return }
         var lines = ["Name,Bundle ID,Path,Measured Bytes,Last Opened"]
         for row in visibleRows {
             let cells = [csvTextField(row.app.name), csvTextField(row.app.bundleIdentifier ?? ""),
@@ -795,7 +810,7 @@ struct ContentView: View {
     }
 
     private func scan(includingContainers: Bool) {
-        guard model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil else { return }
+        guard model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil, !showingHistory else { return }
         partialApprovalsByApp.removeAll()
         model.receipt = nil
         model.refresh(includingContainers: includingContainers)
@@ -960,5 +975,81 @@ private struct BatchRemovalReview: View {
         }
         .padding(22)
         .frame(width: 560)
+    }
+}
+
+
+private struct TrashHistoryView: View {
+    @Bindable var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: Set<UUID> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Removal History").font(.title2.weight(.semibold))
+            Text("Select items to put back at their original paths. Changed items and files with occupied original paths stay in the Trash.")
+                .foregroundStyle(.secondary)
+            Text("If macOS blocks access, reveal the item in Finder and use File → Put Back.")
+                .font(.caption).foregroundStyle(.secondary)
+            if model.recoveryRecords.isEmpty {
+                ContentUnavailableView("No Items Recorded", systemImage: "trash")
+                    .frame(minHeight: 130)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(model.recoveryRecords) { record in
+                            HStack {
+                                Toggle(isOn: selection(for: record)) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(displayedPath(record.original)).textSelection(.enabled)
+                                        Text(record.movedAt, format: .dateTime.month().day().hour().minute())
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                .toggleStyle(.checkbox)
+                                Spacer()
+                                Button("Reveal in Finder") {
+                                    if AppScanner.fileIdentity(at: record.trash) == record.itemIdentity {
+                                        model.reveal(record.trash)
+                                    } else {
+                                        model.recoveryNotice = RemovalNotice(
+                                            title: "The Trash item couldn’t be verified",
+                                            message: "Open the Trash in Finder to check whether it is still there."
+                                        )
+                                    }
+                                }
+                            }
+                            .disabled(model.restoring)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minHeight: 100, idealHeight: 240, maxHeight: 340)
+            }
+            HStack {
+                if model.restoring { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.restoring)
+                Button("Put Back") { model.putBack(selected) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selected.isEmpty || model.restoring)
+            }
+        }
+        .padding(22)
+        .frame(width: 555)
+        .interactiveDismissDisabled(model.restoring)
+        .onChange(of: model.recoveryRecords.map(\.id)) { _, ids in
+            selected.formIntersection(ids)
+        }
+        .alert(item: $model.recoveryNotice) { notice in
+            Alert(title: Text(notice.title), message: Text(notice.message), dismissButton: .default(Text("OK")))
+        }
+    }
+
+    private func selection(for record: TrashRecoveryRecord) -> Binding<Bool> {
+        Binding(get: { selected.contains(record.id) }, set: { value in
+            if value { selected.insert(record.id) }
+            else { selected.remove(record.id) }
+        })
     }
 }
