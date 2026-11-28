@@ -490,14 +490,16 @@ final class UninstallTests: XCTestCase {
         XCTAssertTrue(appMatchesSearchTerm(app, vendorPrefix), "bundle identifier prefix")
         XCTAssertTrue(appMatchesSearchTerm(app, "utili"), "a path component")
         XCTAssertTrue(appMatchesSearchTerm(app, "Utilities/Editor.app"))
+        XCTAssertTrue(appMatchesSearchTerm(app, "~/Utilities/", homePath: app.url.deletingLastPathComponent().deletingLastPathComponent().path))
         XCTAssertFalse(appMatchesSearchTerm(app, "photoshop"))
     }
 
+    @MainActor
     func testAppFilterMatchesRowsByState() throws {
         try makeApp(relativePath: "Editor.app")
         try makeFile(at: library.appendingPathComponent("Caches/\(identifier)/data"))
         let app = try XCTUnwrap(scanner.discover().first)
-        var row = AppRow(app: app)
+        let row = AppRow(app: app, observedLaunch: nil, hasOtherInstallations: false)
 
         XCTAssertTrue(AppModel.row(row, matches: .all, isRunning: false))
         XCTAssertTrue(AppModel.row(row, matches: .removable, isRunning: false))
@@ -513,7 +515,7 @@ final class UninstallTests: XCTestCase {
                                      bundleIdentifier: app.bundleIdentifier, identity: app.identity,
                                      lastOpened: app.lastOpened, isProtected: true,
                                      vendorUninstaller: nil)
-        let protectedRow = AppRow(app: protected)
+        let protectedRow = AppRow(app: protected, observedLaunch: nil, hasOtherInstallations: false)
         XCTAssertTrue(AppModel.row(protectedRow, matches: .protectedApps, isRunning: false))
         XCTAssertFalse(AppModel.row(protectedRow, matches: .removable, isRunning: false))
     }
