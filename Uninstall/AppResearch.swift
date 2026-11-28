@@ -9,20 +9,6 @@ enum AppResearch {
         let sourceURL: URL
     }
 
-    static func webSearchURL(for app: InstalledApp) -> URL? {
-        let query = [app.name, app.bundleIdentifier, "macOS app"]
-            .compactMap { $0 }
-            .joined(separator: " ")
-        var url = URLComponents()
-        url.scheme = "https"
-        url.host = "duckduckgo.com"
-        url.path = "/"
-        url.queryItems = [URLQueryItem(name: "q", value: query)]
-        // Web search forms interpret an unescaped plus as a space.
-        url.percentEncodedQuery = url.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
-        return url.url
-    }
-
     static func lookup(
         _ app: InstalledApp,
         load: @Sendable (URL) async throws -> Data? = fetch
@@ -193,14 +179,16 @@ enum AppResearch {
         }
     }
 
-    private static let session: URLSession = {
+    private static let session = makeSession(requestTimeout: 6, resourceTimeout: 8)
+
+    static func makeSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.urlCache = nil
-        config.timeoutIntervalForRequest = 6
-        config.timeoutIntervalForResource = 8
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
         return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
-    }()
+    }
 
     private static func fetch(_ url: URL) async throws -> Data? {
         var request = URLRequest(url: url)
