@@ -80,13 +80,14 @@ enum TrashRecovery {
         guard renameatx_np(from, trashName, to, originalName, flags) == 0 else {
             let code = errno
             if code == EEXIST || code == ENOTEMPTY { throw RestoreError.occupied }
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+            throw fileError(code)
         }
     }
 
     private static func openDirectory(_ url: URL, expected: FileIdentity) throws -> Int32 {
-        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        // Lookup and rename need directory search access without reading directory contents.
+        let fd = open(url.path, O_SEARCH | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw fileError(errno) }
 
         var info = stat()
         guard fstat(fd, &info) == 0, FileIdentity(info) == expected else {
@@ -94,6 +95,11 @@ enum TrashRecovery {
             throw RestoreError.changedLocation
         }
         return fd
+    }
+
+    private static func fileError(_ code: Int32) -> any Error {
+        if code == EPERM || code == EACCES { return RestoreError.accessDenied }
+        return NSError(domain: NSPOSIXErrorDomain, code: Int(code))
     }
 
     private static func userTrashDirectory(for location: URL) -> URL? {
@@ -105,12 +111,14 @@ enum TrashRecovery {
         case changedLocation
         case changedItem
         case occupied
+        case accessDenied
 
         var errorDescription: String? {
             switch self {
             case .changedLocation: "The original folder or Trash location changed."
             case .changedItem: "The item in the Trash changed or is no longer there."
             case .occupied: "Another item already occupies the original path."
+            case .accessDenied: "macOS denied access. Reveal the item in Finder and choose Put Back."
             }
         }
     }

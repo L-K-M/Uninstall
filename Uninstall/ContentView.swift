@@ -985,8 +985,10 @@ private struct TrashHistoryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Removal History").font(.title2.weight(.semibold))
-            Text("Select items to put back at their original paths. If an item changed or a path is occupied, it stays in the Trash.")
+            Text("Select items to put back at their original paths. Changed items and files with occupied original paths stay in the Trash.")
                 .foregroundStyle(.secondary)
+            Text("If macOS blocks access, reveal the item in Finder and use File → Put Back.")
+                .font(.caption).foregroundStyle(.secondary)
             if model.recoveryRecords.isEmpty {
                 ContentUnavailableView("No Items Recorded", systemImage: "trash")
                     .frame(minHeight: 130)
@@ -994,14 +996,27 @@ private struct TrashHistoryView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(model.recoveryRecords) { record in
-                            Toggle(isOn: selection(for: record)) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(displayedPath(record.original)).textSelection(.enabled)
-                                    Text(record.movedAt, format: .dateTime.month().day().hour().minute())
-                                        .font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                Toggle(isOn: selection(for: record)) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(displayedPath(record.original)).textSelection(.enabled)
+                                        Text(record.movedAt, format: .dateTime.month().day().hour().minute())
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                .toggleStyle(.checkbox)
+                                Spacer()
+                                Button("Reveal in Finder") {
+                                    if AppScanner.fileIdentity(at: record.trash) == record.itemIdentity {
+                                        model.reveal(record.trash)
+                                    } else {
+                                        model.recoveryNotice = RemovalNotice(
+                                            title: "The Trash item couldn’t be verified",
+                                            message: "Open the Trash in Finder to check whether it is still there."
+                                        )
+                                    }
                                 }
                             }
-                            .toggleStyle(.checkbox)
                             .disabled(model.restoring)
                         }
                     }
