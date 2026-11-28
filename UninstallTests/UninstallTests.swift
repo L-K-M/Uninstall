@@ -257,6 +257,12 @@ final class UninstallTests: XCTestCase {
         XCTAssertTrue(longName.hasPrefix("App ("))
     }
 
+    func testMeasurementPrioritizesSelectionWithoutDroppingOtherApps() {
+        XCTAssertEqual(ScanCoordinator.measurementOrder(count: 4, preferring: 2), [2, 0, 1, 3])
+        XCTAssertEqual(ScanCoordinator.measurementOrder(count: 4, preferring: nil), [0, 1, 2, 3])
+        XCTAssertEqual(ScanCoordinator.measurementOrder(count: 0, preferring: 2), [])
+    }
+
     func testDiscoveryDistinguishesRequiredOptionalAndUninspectableLocations() async throws {
         try makeApp(relativePath: "Editor.app")
         let broken = apps.appendingPathComponent("Broken.app", isDirectory: true)

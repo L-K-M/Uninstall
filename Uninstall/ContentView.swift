@@ -18,16 +18,23 @@ private func displayedPath(_ url: URL) -> String {
 struct ContentView: View {
     @State private var model = AppModel()
     @State private var search = ""
-    @State private var sortOrder = [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)]
+    // Explicit per-item decisions, kept across rescans. An item that has never been
+    // decided falls back to its category default, so related files discovered by a
+    // later scan are selected the same way as the ones found the first time.
     @State private var checkedByApp: [String: Set<String>] = [:]
+    @State private var uncheckedByApp: [String: Set<String>] = [:]
 
     private var visibleRows: [AppRow] {
         let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return model.rows.filter {
+        return model.orderedRows.filter {
             term.isEmpty || $0.name.localizedStandardContains(term)
                 || $0.app.bundleIdentifier?.localizedStandardContains(term) == true
+                || $0.app.url.path.localizedStandardContains(term)
         }
-        .sorted(by: compare)
+    }
+
+    private var tableSortOrder: Binding<[KeyPathComparator<AppRow>]> {
+        Binding(get: { model.frozenRowRanks == nil ? model.sortOrder : [] }, set: { model.sortOrder = $0 })
     }
 
     var body: some View {
@@ -66,11 +73,11 @@ struct ContentView: View {
 
             ToolbarItem(placement: .automatic) {
                 Menu {
-                    Button("Largest First") { sortOrder = [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)] }
-                    Button("Smallest First") { sortOrder = [KeyPathComparator(\AppRow.totalSortValue)] }
-                    Button("Recently Opened") { sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue, order: .reverse)] }
-                    Button("Least Recently Opened") { sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue)] }
-                    Button("Name") { sortOrder = [KeyPathComparator(\AppRow.name)] }
+                    Button("Largest First") { model.sortOrder = [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)] }
+                    Button("Smallest First") { model.sortOrder = [KeyPathComparator(\AppRow.totalSortValue)] }
+                    Button("Recently Opened") { model.sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue, order: .reverse)] }
+                    Button("Least Recently Opened") { model.sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue)] }
+                    Button("Name") { model.sortOrder = [KeyPathComparator(\AppRow.name)] }
                 } label: {
                     Label("Sort Apps", systemImage: "arrow.up.arrow.down")
                 }
@@ -95,11 +102,6 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshRunningApps()
         }
-        .onChange(of: search) {
-            if !visibleRows.contains(where: { $0.id == model.selection }) {
-                model.selection = nil
-            }
-        }
         .sheet(item: $model.pendingPlan) { plan in
             RemovalReview(plan: plan, cancel: { model.pendingPlan = nil },
                           confirm: { model.confirmRemoval(plan) })
@@ -113,7 +115,7 @@ struct ContentView: View {
         @Bindable var model = model
         let rows = visibleRows
 
-        return Table(rows, selection: $model.selection, sortOrder: $sortOrder) {
+        return Table(rows, selection: $model.selection, sortOrder: tableSortOrder) {
             TableColumn("App", value: \.name) { row in
                 HStack(spacing: 8) {
                     AppIcon(url: row.app.url, size: 24)
@@ -330,47 +332,45 @@ struct ContentView: View {
         }
     }
 
+    /// The related items that should be moved with the app.
+    ///
+    /// An item counts as selected when the user checked it, or when the user has never
+    /// decided and its category is selected by default. Items the user unchecked stay
+    /// unchecked, and items a later scan discovers pick up their category default.
     private func checkedFiles(for row: AppRow) -> Set<String> {
         guard model.hasCompleteDiscovery, !row.hasOtherInstallations, !row.app.isProtected else { return [] }
-        return checkedByApp[row.id] ?? Set((row.footprint?.relatedItems ?? [])
-            .filter { $0.canRemove && $0.category.selectedByDefault }.map(\.id))
+        let items = row.footprint?.relatedItems ?? []
+        let checked = checkedByApp[row.id] ?? []
+        let unchecked = uncheckedByApp[row.id] ?? []
+        return Set(items.filter { item in
+            checked.contains(item.id)
+                || (!unchecked.contains(item.id) && item.canRemove && item.category.selectedByDefault)
+        }.map(\.id))
     }
 
     private func binding(for item: RelatedItem, in row: AppRow) -> Binding<Bool> {
         Binding {
             !row.hasOtherInstallations && model.hasCompleteDiscovery && !row.app.isProtected && checkedFiles(for: row).contains(item.id)
         } set: { checked in
-            var items = checkedFiles(for: row)
+            var checkedSet = checkedByApp[row.id] ?? []
+            var uncheckedSet = uncheckedByApp[row.id] ?? []
             if checked {
-                items.insert(item.id)
+                checkedSet.insert(item.id)
+                uncheckedSet.remove(item.id)
             } else {
-                items.remove(item.id)
+                checkedSet.remove(item.id)
+                uncheckedSet.insert(item.id)
             }
-            checkedByApp[row.id] = items
+            checkedByApp[row.id] = checkedSet
+            uncheckedByApp[row.id] = uncheckedSet
         }
     }
 
     private func scan(includingContainers: Bool) {
-        checkedByApp = [:]
         model.refresh(includingContainers: includingContainers)
     }
 
-    private func compare(_ left: AppRow, _ right: AppRow) -> Bool {
-        for comparator in sortOrder {
-            if comparator.keyPath == \AppRow.lastOpenedSortValue,
-               (left.lastOpened == nil) != (right.lastOpened == nil) {
-                return left.lastOpened != nil
-            }
-            if comparator.keyPath == \AppRow.totalSortValue,
-               (left.footprint == nil) != (right.footprint == nil) {
-                return left.footprint != nil
-            }
-            let order = comparator.compare(left, right)
-            if order != .orderedSame { return order == .orderedAscending }
-        }
-        let nameOrder = left.name.localizedStandardCompare(right.name)
-        return nameOrder == .orderedSame ? left.id < right.id : nameOrder == .orderedAscending
-    }
+
 }
 
 private struct AppIcon: View {
@@ -378,7 +378,7 @@ private struct AppIcon: View {
     let size: CGFloat
 
     var body: some View {
-        Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+        Image(nsImage: IconCache.icon(for: url))
             .resizable()
             .aspectRatio(contentMode: .fit)
             .frame(width: size, height: size)
