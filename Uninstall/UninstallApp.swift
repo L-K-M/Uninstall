@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 extension Notification.Name {
@@ -9,6 +10,7 @@ extension Notification.Name {
 
     /// Rescans including app containers.
     static let uninstallScanIncludingContainers = Notification.Name("UninstallScanIncludingContainers")
+    static let uninstallExportList = Notification.Name("UninstallExportList")
 }
 
 @main
@@ -20,6 +22,18 @@ struct UninstallApp: App {
         .defaultSize(width: 960, height: 620)
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About Uninstall") {
+                    let credits = NSAttributedString(string: "Review installed apps and move selected files to the Trash.")
+                    NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+                }
+            }
+            CommandGroup(after: .saveItem) {
+                Button("Export Current List…") {
+                    NotificationCenter.default.post(name: .uninstallExportList, object: nil)
+                }
+                .keyboardShortcut("e", modifiers: .command)
+            }
             CommandGroup(after: .textEditing) {
                 Button("Find") {
                     NotificationCenter.default.post(name: .uninstallFocusSearch, object: nil)

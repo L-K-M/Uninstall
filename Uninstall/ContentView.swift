@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 private func diskSize(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
@@ -12,6 +13,12 @@ private func diskSize(_ usage: DiskUsage) -> String {
 
 func displayedPath(_ url: URL, homePath: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String {
     url.path.hasPrefix(homePath + "/") ? "~" + url.path.dropFirst(homePath.count) : url.path
+}
+
+func csvTextField(_ value: String) -> String {
+    let first = value.trimmingCharacters(in: .whitespacesAndNewlines).first
+    let safe = first.map { "=+-@".contains($0) } == true ? "'" + value : value
+    return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
 }
 
 struct ContentView: View {
@@ -132,6 +139,9 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .uninstallScanIncludingContainers)) { _ in
             scan(includingContainers: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .uninstallExportList)) { _ in
+            exportCurrentList()
         }
         .onExitCommand {
             // Escape clears an active search before it does anything else.
@@ -760,6 +770,27 @@ struct ContentView: View {
             checkedByApp[row.id] = updated.checked
             uncheckedByApp[row.id] = updated.unchecked
             partialApprovalsByApp[row.id] = updated.partialApprovals
+        }
+    }
+
+    private func exportCurrentList() {
+        guard model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil else { return }
+        var lines = ["Name,Bundle ID,Path,Measured Bytes,Last Opened"]
+        for row in visibleRows {
+            let cells = [csvTextField(row.app.name), csvTextField(row.app.bundleIdentifier ?? ""),
+                         csvTextField(row.app.url.path), row.footprint.map { String($0.totalBytes) } ?? "",
+                         csvTextField(row.lastOpened?.ISO8601Format() ?? "")]
+            lines.append(cells.joined(separator: ","))
+        }
+
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Uninstall Apps.csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do {
+            try (lines.joined(separator: "\r\n") + "\r\n").write(to: destination, atomically: true, encoding: .utf8)
+        } catch {
+            model.notice = RemovalNotice(title: "Couldn’t export the app list", message: error.localizedDescription)
         }
     }
 

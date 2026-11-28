@@ -91,6 +91,44 @@ final class AppRow: Identifiable {
     var totalSortValue: Int64 { footprint?.totalBytes ?? 0 }
 }
 
+private enum SortColumn: String {
+    case size
+    case lastOpened
+    case name
+
+    func comparator(order: SortOrder) -> KeyPathComparator<AppRow> {
+        switch self {
+        case .size: KeyPathComparator(\AppRow.totalSortValue, order: order)
+        case .lastOpened: KeyPathComparator(\AppRow.lastOpenedSortValue, order: order)
+        case .name: KeyPathComparator(\AppRow.name, order: order)
+        }
+    }
+
+    static func load() -> [KeyPathComparator<AppRow>] {
+        let defaults = UserDefaults.standard
+        guard let value = defaults.string(forKey: "sortColumn"), let column = Self(rawValue: value) else {
+            return [.init(\AppRow.totalSortValue, order: .reverse)]
+        }
+        return [column.comparator(order: defaults.bool(forKey: "sortDescending") ? .reverse : .forward)]
+    }
+
+    static func save(_ order: [KeyPathComparator<AppRow>]) {
+        guard let first = order.first else { return }
+        let column: Self
+        if first.keyPath == \AppRow.totalSortValue {
+            column = .size
+        } else if first.keyPath == \AppRow.lastOpenedSortValue {
+            column = .lastOpened
+        } else if first.keyPath == \AppRow.name {
+            column = .name
+        } else {
+            return
+        }
+        UserDefaults.standard.set(column.rawValue, forKey: "sortColumn")
+        UserDefaults.standard.set(first.order == .reverse, forKey: "sortDescending")
+    }
+}
+
 /// Which related items move to the Trash along with an app.
 ///
 /// Kept as a plain value type so the selection rules can be tested without a view.
@@ -229,7 +267,9 @@ final class AppModel {
     private(set) var incompleteLocations: [URL] = []
     private(set) var hasCompleteDiscovery = false
     private(set) var frozenRowRanks: [String: Int]?
-    var sortOrder = [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)]
+    var sortOrder = SortColumn.load() {
+        didSet { SortColumn.save(sortOrder) }
+    }
     private(set) var removingName: String?
     private(set) var runningPaths: Set<String> = []
     private(set) var status: String?

@@ -676,6 +676,12 @@ final class UninstallTests: XCTestCase {
         XCTAssertFalse(result.problems.isEmpty)
     }
 
+    func testCSVQuotesSeparatorsAndPreventsFormulaInterpretation() {
+        XCTAssertEqual(csvTextField("Editor, \"Pro\"\n2026"), "\"Editor, \"\"Pro\"\"\n2026\"")
+        XCTAssertEqual(csvTextField("  =1+1"), "\"'  =1+1\"")
+        XCTAssertEqual(csvTextField("/Applications/Editor.app"), "\"/Applications/Editor.app\"")
+    }
+
     @discardableResult
     private func makeApp(relativePath: String, bundleIdentifier: String? = nil) throws -> URL {
         let app = apps.appendingPathComponent(relativePath, isDirectory: true).standardizedFileURL
