@@ -216,6 +216,7 @@ enum AppFilter: String, CaseIterable, Sendable, Identifiable {
     case relatedFiles
     case running
     case protectedApps
+    case hideRecentlyUsed
 
     var id: String { rawValue }
 
@@ -226,6 +227,7 @@ enum AppFilter: String, CaseIterable, Sendable, Identifiable {
         case .relatedFiles: "Has Related Files"
         case .running: "Running"
         case .protectedApps: "Protected"
+        case .hideRecentlyUsed: "Hide Used in Last 6 Months"
         }
     }
 }
@@ -263,7 +265,7 @@ struct RemovalNotice: Identifiable {
 final class AppModel {
     private(set) var rows: [AppRow] = []
     private(set) var isScanning = false
-    private(set) var completedScans = 0
+    private(set) var isDiscovering = false
     private(set) var incompleteLocations: [URL] = []
     private(set) var hasCompleteDiscovery = false
     private(set) var frozenRowRanks: [String: Int]?
@@ -271,28 +273,60 @@ final class AppModel {
         didSet { SortColumn.save(sortOrder) }
     }
     private(set) var removingName: String?
+    private(set) var quittingForRemoval: String?
     private(set) var runningPaths: Set<String> = []
     private(set) var status: String?
     private(set) var restoring = false
     private(set) var recoveryRecords = RecoveryHistory.load()
     var recoveryNotice: RemovalNotice?
-    var selection: String?
+    var tableSelection: Set<String> = []
+    private(set) var checkedApps: Set<String> = []
     var pendingPlan: RemovalPlan?
     var pendingBatch: RemovalBatch?
-    var batchSelection: Set<String> = []
     var notice: RemovalNotice?
     var receipt: RemovalReceipt?
 
-    @ObservationIgnored private let scanner = AppScanner.standard
+    @ObservationIgnored private let scanner: AppScanner
+    @ObservationIgnored private let executeRemoval: (RemovalPlan) async -> RemovalResult
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var scanGeneration = UUID()
+    @ObservationIgnored private var movedPathsDuringScan: Set<String> = []
     @ObservationIgnored private var didStart = false
     @ObservationIgnored private var includeContainers = false
     @ObservationIgnored private var observedLaunches = UserDefaults.standard.object(forKey: "observedLaunches") as? [String: Double] ?? [:]
 
-    var selectedRow: AppRow? { rows.first { $0.id == selection } }
+    init(scanner: AppScanner = .standard,
+         executeRemoval: @escaping (RemovalPlan) async -> RemovalResult = AppRemoval.performInBackground) {
+        self.scanner = scanner
+        self.executeRemoval = executeRemoval
+    }
 
-    static func row(_ row: AppRow, matches filter: AppFilter, isRunning: Bool) -> Bool {
+    var completedScans: Int { rows.count { $0.footprint != nil } }
+
+    var selectedRow: AppRow? {
+        guard tableSelection.count == 1, let id = tableSelection.first else { return nil }
+        return rows.first { $0.id == id }
+    }
+
+    var canReviewRemoval: Bool {
+        !isDiscovering && removingName == nil && !restoring && pendingPlan == nil && pendingBatch == nil
+    }
+
+    func setChecked(_ checked: Bool, for row: AppRow) {
+        if checked {
+            guard !row.app.isProtected else { return }
+            checkedApps.insert(row.id)
+        } else {
+            checkedApps.remove(row.id)
+        }
+    }
+
+    func clearCheckedApps() {
+        checkedApps.removeAll()
+    }
+
+    static func row(_ row: AppRow, matches filter: AppFilter, isRunning: Bool,
+                    now: Date = .now, calendar: Calendar = .current) -> Bool {
         switch filter {
         case .all:
             return true
@@ -304,6 +338,11 @@ final class AppModel {
             return isRunning
         case .protectedApps:
             return row.app.isProtected
+        case .hideRecentlyUsed:
+            guard !isRunning else { return false }
+            guard let lastOpened = row.lastOpened,
+                  let cutoff = calendar.date(byAdding: .month, value: -6, to: now) else { return true }
+            return lastOpened < cutoff
         }
     }
 
@@ -347,8 +386,9 @@ final class AppModel {
         let generation = UUID()
         scanGeneration = generation
         frozenRowRanks = Dictionary(uniqueKeysWithValues: orderedRows.enumerated().map { ($0.element.id, $0.offset) })
+        movedPathsDuringScan.removeAll()
         isScanning = true
-        completedScans = 0
+        isDiscovering = true
         if !preservingStatus { status = nil }
         refreshRunningApps()
         let scanner = scanner
@@ -359,6 +399,7 @@ final class AppModel {
             defer {
                 if scanGeneration == generation {
                     isScanning = false
+                    isDiscovering = false
                     frozenRowRanks = nil
                 }
             }
@@ -373,25 +414,30 @@ final class AppModel {
                     counts[identifier.lowercased(), default: 0] += 1
                 }
             }
-            rows = apps.map { app in
+            let checkedIdentities = Dictionary(uniqueKeysWithValues: rows.filter { checkedApps.contains($0.id) }
+                .map { ($0.id, $0.app.identity) })
+            let discoveredRows = apps.map { app in
                 let copies = counts[app.bundleIdentifier?.lowercased() ?? "", default: 0]
                 return AppRow(app: app, observedLaunch: observedLaunch(for: app), hasOtherInstallations: copies > 1)
             }
+            rows = discoveredRows
+            isDiscovering = false
             refreshRunningApps()
             if hasCompleteDiscovery { pruneObservedLaunches() }
             let rowIDs = Set(rows.map(\.id))
-            batchSelection.formIntersection(rowIDs)
-            if selection.map({ !rowIDs.contains($0) }) == true { selection = nil }
+            tableSelection.formIntersection(rowIDs)
+            checkedApps = Set(rows.filter { checkedIdentities[$0.id] == $0.app.identity }.map(\.id))
 
+            let selectedID = tableSelection.count == 1 ? tableSelection.first : nil
             let order = ScanCoordinator.measurementOrder(count: apps.count,
-                                                        preferring: apps.firstIndex { $0.id == selection })
+                                                        preferring: apps.firstIndex { $0.id == selectedID })
             await ScanCoordinator.measure(scanner, apps: apps, order: order, includingContainers: includeContainers) {
                 updates in
                 guard scanGeneration == generation else { return }
                 for (index, footprint) in updates {
-                    rows[index].footprint = footprint
+                    // Removal can shrink the table while this scan is measuring.
+                    discoveredRows[index].footprint = footprint.updatingAfterMove(movedPathsDuringScan) ?? footprint
                 }
-                completedScans += updates.count
             }
         }
     }
@@ -441,16 +487,17 @@ final class AppModel {
     }
 
     func prepareRemoval(for row: AppRow, relatedIDs: Set<String>) {
-        guard removingName == nil, !restoring, pendingPlan == nil, pendingBatch == nil,
+        guard canReviewRemoval,
               let plan = makePlan(for: row, relatedIDs: relatedIDs) else { return }
         receipt = nil
         pendingPlan = plan
     }
 
-    func prepareBatch(relatedIDs: (AppRow) -> Set<String>) {
-        guard removingName == nil, !restoring, pendingPlan == nil, pendingBatch == nil else { return }
-        let selected = orderedRows.filter { batchSelection.contains($0.id) }
-        guard selected.count > 1 else { return }
+    func prepareSelectedRemoval(relatedIDs: (AppRow) -> Set<String>) {
+        guard canReviewRemoval else { return }
+        let ids = checkedApps.isEmpty ? tableSelection : checkedApps
+        let selected = orderedRows.filter { ids.contains($0.id) }
+        guard !selected.isEmpty, selected.count == ids.count else { return }
         var plans: [RemovalPlan] = []
         var blocked: [String] = []
         for row in selected {
@@ -462,7 +509,13 @@ final class AppModel {
         }
         guard blocked.isEmpty else {
             notice = RemovalNotice(title: "Some selected apps can’t be moved",
-                                   message: blocked.joined(separator: "\n"))
+                                   message: blocked.joined(separator: "\n")
+                                       + "\n\nDeselect these apps to continue.")
+            return
+        }
+        if plans.count == 1 {
+            receipt = nil
+            pendingPlan = plans.first
             return
         }
         let batch = RemovalBatch(plans: plans)
@@ -477,7 +530,7 @@ final class AppModel {
 
     private func makePlan(for row: AppRow, relatedIDs: Set<String>) -> RemovalPlan? {
         guard let current = rows.first(where: { $0.id == row.id && $0.app.identity == row.app.identity }),
-              !current.app.isProtected, !isRunning(current.app)
+              !current.app.isProtected
         else { return nil }
 
         let related = current.hasOtherInstallations || !hasCompleteDiscovery ? [] : (current.footprint?.relatedItems ?? []).filter {
@@ -500,9 +553,9 @@ final class AppModel {
 
     private func isInUse(_ plan: RemovalPlan) -> Bool {
         NSWorkspace.shared.runningApplications.contains { active in
+            guard !active.isTerminated else { return false }
             let app = plan.app
-            if let path = active.bundleURL?.resolvingSymlinksInPath().path,
-               path == app.id || path.hasPrefix(app.id + "/") { return true }
+            if belongsToApp(active, app: app) { return true }
             guard let identifier = app.bundleIdentifier else { return false }
             return active.bundleIdentifier?.caseInsensitiveCompare(identifier) == .orderedSame
                 && (active.bundleURL == nil || !plan.relatedItems.isEmpty)
@@ -516,24 +569,13 @@ final class AppModel {
                                    message: "Scan all app locations again before removing related files.")
             return
         }
-        if let active = plans.first(where: isInUse) {
-            refreshRunningApps()
-            notice = RemovalNotice(title: "Quit \(active.app.name) first",
-                                   message: "The app or another copy is running.")
-            return
-        }
-
-        let canUpdateRowsLocally = hasCompleteDiscovery && !isScanning
         let icons = Dictionary(uniqueKeysWithValues: plans.map { ($0.app.id, IconCache.icon(for: $0.app.url)) })
         removingName = plans.count == 1 ? first.app.name : "\(plans.count) apps"
         status = nil
-        scanGeneration = UUID()
-        scanTask?.cancel()
-        isScanning = false
-        frozenRowRanks = nil
 
         Task {
-            let batchResult = await AppRemoval.runBatch(plans, isInUse: isInUse)
+            let batchResult = await AppRemoval.runBatch(plans, isInUse: isInUse,
+                                                        prepare: quitForRemoval, execute: executeRemoval)
             let results = batchResult.attempted
             let records = results.flatMap { $0.1.trashed.compactMap(\.recovery) }
             if !records.isEmpty {
@@ -542,30 +584,26 @@ final class AppModel {
             }
             let stopped = batchResult.wasCancelled
             var problems = batchResult.problems
-            removingName = nil
             let moved = results.filter { $0.1.moved.contains($0.0.app.url) }
+            applyMovedItems(apps: moved.map { $0.0.app }, paths: Set(results.flatMap { $0.1.moved.map(\.path) }))
+            removingName = nil
             if let (firstMoved, firstResult) = moved.first, let icon = icons[firstMoved.app.id] {
                 if stopped { problems.append("Removal was canceled after some items moved.") }
-                if results.count < plans.count {
-                    let count = plans.count - results.count
-                    problems.append(count == 1 ? "One selected app was left unchanged." : "\(count) selected apps were left unchanged.")
+                let remaining = plans.count - moved.count
+                if remaining > 0 {
+                    problems.append(remaining == 1 ? "One selected app was left in place." : "\(remaining) selected apps were left in place.")
                 }
                 let appName = moved.count == 1 ? firstMoved.app.name : "\(moved.count) apps"
                 let relatedCount = moved.reduce(0) { $0 + $1.1.moved.count - 1 }
                 receipt = RemovalReceipt(appName: appName, icon: icon,
                                          trashURL: firstResult.trashed.first { $0.original == firstMoved.app.url }?.trash,
                                          relatedCount: relatedCount, problems: problems, appsMoved: moved.count)
-                if canUpdateRowsLocally && problems.isEmpty {
-                    for (plan, _) in moved { removeRowsAfterSuccessfulRemoval(plan.app) }
-                    return
-                }
             } else if !problems.isEmpty {
                 notice = RemovalNotice(title: "Couldn’t move the selected apps to Trash",
                                        message: problems.joined(separator: "\n\n"))
             } else if stopped {
                 status = "Removal canceled."
             }
-            refresh(preservingStatus: true)
         }
     }
 
@@ -577,6 +615,7 @@ final class AppModel {
         scanGeneration = UUID()
         scanTask?.cancel()
         isScanning = false
+        isDiscovering = false
         frozenRowRanks = nil
 
         Task {
@@ -612,13 +651,21 @@ final class AppModel {
         }
     }
 
-    private func removeRowsAfterSuccessfulRemoval(_ app: InstalledApp) {
-        Self.removeRow(app, from: &rows)
-        batchSelection.remove(app.id)
-        if selection == app.id || selection == nil { selection = batchSelection.count == 1 ? batchSelection.first : nil }
-        completedScans = rows.count
+    private func applyMovedItems(apps: [InstalledApp], paths: Set<String>) {
+        guard !paths.isEmpty else { return }
+        for app in apps {
+            Self.removeRow(app, from: &rows)
+            tableSelection.remove(app.id)
+            checkedApps.remove(app.id)
+        }
+        if isScanning { movedPathsDuringScan.formUnion(paths) }
+        for row in rows {
+            if let footprint = row.footprint, let updated = footprint.updatingAfterMove(paths) {
+                row.footprint = updated
+            }
+        }
         refreshRunningApps()
-        pruneObservedLaunches()
+        if hasCompleteDiscovery { pruneObservedLaunches() }
     }
 
     static func removeRow(_ app: InstalledApp, from rows: inout [AppRow]) {
@@ -644,27 +691,42 @@ final class AppModel {
     func quit(_ app: InstalledApp) {
         guard removingName == nil, !app.isProtected else { return }
         Task {
-            if !(await quitExactCopy(app)) {
+            if !(await requestQuit(app)) {
                 notice = RemovalNotice(title: "Couldn’t quit \(app.name)",
                                        message: "\(app.name) is still running. Quit it manually, then try again.")
             }
         }
     }
 
-    func quitExactCopy(_ app: InstalledApp) async -> Bool {
-        guard removingName == nil, !app.isProtected else { return false }
-        let matches = NSWorkspace.shared.runningApplications.filter {
-            $0.bundleURL?.resolvingSymlinksInPath().path == app.id
-        }
-        matches.forEach { $0.terminate() }
-        for _ in 0..<16 {
-            refreshRunningApps()
-            if !isRunning(app) { return true }
+    private func quitForRemoval(_ plan: RemovalPlan) async -> String? {
+        guard !runningCopies(of: plan.app).isEmpty else { return nil }
+        quittingForRemoval = plan.app.name
+        defer { quittingForRemoval = nil }
+        if await requestQuit(plan.app) { return nil }
+        return "Couldn’t quit \(plan.app.name). Respond to any save prompts in the app, then try again."
+    }
+
+    private func belongsToApp(_ running: NSRunningApplication, app: InstalledApp) -> Bool {
+        guard let path = running.bundleURL?.resolvingSymlinksInPath().path else { return false }
+        return path == app.id || path.hasPrefix(app.id + "/")
+    }
+
+    private func runningCopies(of app: InstalledApp) -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && belongsToApp($0, app: app) }
+    }
+
+    private func requestQuit(_ app: InstalledApp) async -> Bool {
+        guard !app.isProtected else { return false }
+        let deadline = ContinuousClock.now + .seconds(15)
+        let running = runningCopies(of: app)
+        running.forEach { $0.terminate() }
+        defer { refreshRunningApps() }
+        while !runningCopies(of: app).isEmpty {
+            guard ContinuousClock.now < deadline else { return false }
             do { try await Task.sleep(for: .milliseconds(250)) }
             catch { return false }
         }
-        refreshRunningApps()
-        return !isRunning(app)
+        return true
     }
 
     func reveal(_ url: URL) {

@@ -146,6 +146,30 @@ final class UninstallTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: app.url.path))
     }
 
+    func testRelatedFileChangedDuringRemovalStopsFurtherMoves() throws {
+        try makeApp(relativePath: "Editor.app")
+        let cache = library.appendingPathComponent("Caches/\(identifier)")
+        let logs = library.appendingPathComponent("Logs/\(identifier)")
+        try makeFile(at: cache)
+        try makeFile(at: logs)
+        let app = try XCTUnwrap(scanner.discover().first)
+        let items = scanner.measure(app).relatedItems
+        XCTAssertEqual(items.map(\.url.path), [cache.path, logs.path])
+
+        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: items), moveToTrash: { url in
+            XCTAssertEqual(url, app.url)
+            let destination = url.appendingPathExtension("moved")
+            try FileManager.default.moveItem(at: url, to: destination)
+            try FileManager.default.moveItem(at: cache, to: cache.appendingPathExtension("old"))
+            try makeFile(at: cache)
+            return destination
+        })
+
+        XCTAssertEqual(result.moved, [app.url])
+        XCTAssertEqual(result.problems.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logs.path))
+    }
+
     func testOnlySelectedRelatedFilesAreMovedAndPartialFailureIsReported() throws {
         try makeApp(relativePath: "Editor.app")
         for path in ["Caches/\(identifier)", "Logs/\(identifier)", "Preferences/\(identifier).plist"] {
@@ -169,48 +193,71 @@ final class UninstallTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(result.problems.first).contains("/Logs/"))
     }
 
-    func testPermissionDeniedRetriesTheAppWithAuthorization() throws {
+    @MainActor
+    func testBatchRequestsAuthorizationOnceForAllPermissionDeniedApps() async throws {
         try makeApp(relativePath: "Editor.app")
+        try makeApp(relativePath: "Reader.app")
+        try makeApp(relativePath: "Viewer.app")
         try makeFile(at: library.appendingPathComponent("Caches/\(identifier)"))
-        let app = try XCTUnwrap(scanner.discover().first)
-        let cache = try XCTUnwrap(scanner.measure(app).relatedItems.first)
-        var authorized: [URL] = []
+        let plans = scanner.discover().map { app in
+            RemovalPlan(app: app, relatedItems: app.name == "Editor" ? scanner.measure(app).relatedItems : [])
+        }
+        let allowed = try XCTUnwrap(plans.first { $0.app.name == "Viewer" })
+        let denied = plans.filter { $0.id != allowed.id }
+        let editor = try XCTUnwrap(denied.first { $0.app.name == "Editor" })
+        let cache = try XCTUnwrap(editor.relatedItems.first)
+        var authorized: [[URL]] = []
         var ordinary: [URL] = []
 
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [cache], bundleUsage: scanner.measure(app).bundle), moveWithAuthorization: { appToMove in
-            authorized.append(appToMove.url)
-            return appToMove.url
-        }, moveToTrash: { url in
-            ordinary.append(url)
-            if url == app.url { throw CocoaError(.fileWriteNoPermission) }
-            return url
+        let result = await AppRemoval.runBatch(plans, isInUse: { _ in false }, execute: { plan in
+            AppRemoval.perform(plan, moveToTrash: { url in
+                ordinary.append(url)
+                guard url == allowed.app.url else { throw CocoaError(.fileWriteNoPermission) }
+                return url.appendingPathExtension("trashed")
+            })
+        }, authorize: { pending in
+            AppRemoval.performAuthorized(pending, moveWithAuthorization: { approved in
+                authorized.append(approved.map(\.app.url))
+                return (approved.map { $0.app.url.appendingPathExtension("trashed") }, nil)
+            }, moveToTrash: { url in
+                ordinary.append(url)
+                return url.appendingPathExtension("trashed")
+            })
         })
 
-        XCTAssertEqual(authorized, [app.url])
-        XCTAssertEqual(ordinary, [app.url, cache.url])
-        XCTAssertEqual(result.moved, [app.url, cache.url])
+        XCTAssertEqual(authorized, [denied.map(\.app.url)])
+        XCTAssertEqual(ordinary, plans.map(\.app.url) + [cache.url])
+        XCTAssertEqual(result.attempted.flatMap { $0.1.moved }.count, 4)
         XCTAssertTrue(result.problems.isEmpty)
         XCTAssertFalse(result.wasCancelled)
     }
 
-    func testCancellingAuthorizationStopsBeforeMovingRelatedFiles() throws {
+    @MainActor
+    func testCancellingAuthorizationStopsBeforeMovingRelatedFiles() async throws {
         try makeApp(relativePath: "Editor.app")
         try makeFile(at: library.appendingPathComponent("Caches/\(identifier)"))
         let app = try XCTUnwrap(scanner.discover().first)
         let cache = try XCTUnwrap(scanner.measure(app).relatedItems.first)
+        let plan = RemovalPlan(app: app, relatedItems: [cache])
         var attempted: [URL] = []
-
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [cache], bundleUsage: scanner.measure(app).bundle), moveWithAuthorization: { appToMove in
-            XCTAssertEqual(appToMove.url, app.url)
-            throw CocoaError(.userCancelled)
-        }, moveToTrash: { url in
-            attempted.append(url)
-            throw POSIXError(.EACCES)
+        let result = await AppRemoval.runBatch([plan], isInUse: { _ in false }, execute: { plan in
+            AppRemoval.perform(plan, moveToTrash: { url in
+                attempted.append(url)
+                throw POSIXError(.EACCES)
+            })
+        }, authorize: { pending in
+            AppRemoval.performAuthorized(pending, moveWithAuthorization: { approved in
+                XCTAssertEqual(approved.map(\.app.url), [app.url])
+                throw CocoaError(.userCancelled)
+            }, moveToTrash: { _ in
+                XCTFail("Cancellation must leave the related files in place")
+                return nil
+            })
         })
 
         XCTAssertEqual(attempted, [app.url])
         XCTAssertTrue(result.wasCancelled)
-        XCTAssertTrue(result.moved.isEmpty)
+        XCTAssertTrue(result.attempted.isEmpty)
         XCTAssertTrue(result.problems.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: app.url.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: cache.url.path))
@@ -219,14 +266,11 @@ final class UninstallTests: XCTestCase {
     func testOtherTrashErrorsDoNotRequestAuthorization() throws {
         try makeApp(relativePath: "Editor.app")
         let app = try XCTUnwrap(scanner.discover().first)
-
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [], bundleUsage: scanner.measure(app).bundle), moveWithAuthorization: { _ in
-            XCTFail("An invalid filename must not trigger administrator authentication")
-            return URL(fileURLWithPath: "/")
-        }, moveToTrash: { _ in
+        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: []), moveToTrash: { _ in
             throw CocoaError(.fileWriteInvalidFileName)
         })
 
+        XCTAssertFalse(result.requiresAuthorization)
         XCTAssertTrue(result.moved.isEmpty)
         XCTAssertEqual(result.problems.count, 1)
         XCTAssertFalse(result.wasCancelled)
@@ -249,22 +293,24 @@ final class UninstallTests: XCTestCase {
                        [app.url.path + ".trashed", cache.url.path + ".trashed"])
     }
 
-    func testRemovalKeepsTrashDestinationsWhenAuthorizationIsCancelled() throws {
+    func testAuthorizedBatchReportsMovesCompletedBeforeFailure() throws {
         try makeApp(relativePath: "Editor.app")
-        let app = try XCTUnwrap(scanner.discover().first)
-        let plan = RemovalPlan(app: app, relatedItems: [], bundleUsage: scanner.measure(app).bundle)
+        try makeApp(relativePath: "Reader.app")
+        try makeFile(at: library.appendingPathComponent("Caches/\(identifier)"))
+        let plans = scanner.discover().map { RemovalPlan(app: $0, relatedItems: scanner.measure($0).relatedItems) }
+        let first = try XCTUnwrap(plans.first)
+        let destination = first.app.url.appendingPathExtension("trashed")
 
-        let result = AppRemoval.perform(plan, moveWithAuthorization: { _ in
-            throw CocoaError(.userCancelled)
-        }, moveToTrash: { url in
-            if url == app.url { throw CocoaError(.fileWriteNoPermission) }
-            return url.appendingPathExtension("trashed")
+        let result = AppRemoval.performAuthorized(plans, moveWithAuthorization: { _ in
+            ([destination], "Second bundle changed after the scan.")
+        }, moveToTrash: { _ in
+            XCTFail("Failed authorization must stop before moving any related files")
+            return nil
         })
 
-        XCTAssertTrue(result.wasCancelled)
-        XCTAssertTrue(result.moved.isEmpty)
-        XCTAssertTrue(result.trashed.isEmpty)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: app.url.path))
+        XCTAssertEqual(result.problems, ["Second bundle changed after the scan."])
+        XCTAssertEqual(result.attempted.flatMap { $0.1.moved }, [first.app.url])
+        XCTAssertEqual(result.attempted.flatMap { $0.1.trashed }.first?.trash, destination)
     }
 
     func testReceiptSummaryCountsTheAppItself() throws {
@@ -285,12 +331,11 @@ final class UninstallTests: XCTestCase {
     }
 
     func testAdministratorMoveOutcomeParsesSentinelDespiteDiagnostics() {
-        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 0,
-                                                  output: "warning\nUNINSTALL_MOVE_OK\n"),
-                       .moved(nil))
-        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 1,
-                                                  output: "boom\nUNINSTALL_MOVE_OK"),
-                       .failed("boom\nUNINSTALL_MOVE_OK"))
+        let output = #"UNINSTALL_MOVES {"destinations":["/Trash/Editor.app"],"problem":"Reader changed."}"#
+        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 0, output: "warning\n" + output),
+                       .finished([URL(fileURLWithPath: "/Trash/Editor.app")], problem: "Reader changed."))
+        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 1, output: "boom\n" + output),
+                       .failed("boom\n" + output))
         XCTAssertEqual(AdministratorTrash.outcome(processStatus: 0,
                                                   output: "notice\nUNINSTALL_MOVE_CANCELLED"),
                        .cancelled)
@@ -305,10 +350,10 @@ final class UninstallTests: XCTestCase {
 
     func testAdministratorMoveReportsDestinationWithLineBreaks() throws {
         let path = "/Trash/Editor\nSecond\tLine.app"
-        let encoded = String(decoding: try JSONEncoder().encode(path), as: UTF8.self)
+        let encoded = String(decoding: try JSONEncoder().encode(["destinations": [path]]), as: UTF8.self)
         XCTAssertEqual(
-            AdministratorTrash.outcome(processStatus: 0, output: "warning\nUNINSTALL_MOVE_OK \(encoded)\n"),
-            .moved(URL(fileURLWithPath: path))
+            AdministratorTrash.outcome(processStatus: 0, output: "warning\nUNINSTALL_MOVES \(encoded)\n"),
+            .finished([URL(fileURLWithPath: path)], problem: nil)
         )
     }
 
@@ -553,6 +598,97 @@ final class UninstallTests: XCTestCase {
         XCTAssertFalse(footprint.isComplete)
     }
 
+    func testAppResearchSkipsRequestsWithoutABundleID() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let fixture = try XCTUnwrap(scanner.discover().first)
+        let app = InstalledApp(id: fixture.id, url: fixture.url, name: fixture.name,
+                               bundleIdentifier: nil, identity: fixture.identity,
+                               lastOpened: nil, isProtected: false, vendorUninstaller: nil)
+
+        let result = try await AppResearch.lookup(app) { _ in
+            XCTFail("A lookup without a bundle ID must make no requests")
+            return nil
+        }
+        XCTAssertNil(result)
+    }
+
+    func testAppResearchMatchesExactMacStoreBundleID() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let response = """
+        {"results":[
+            {"bundleId":"com.other.editor","kind":"mac-software","trackId":100,"trackName":"Other Editor","description":"Wrong app"},
+            {"bundleId":"\(identifier)","kind":"software","trackId":101,"trackName":"Mobile Editor","description":"Wrong platform"},
+            {"bundleId":"\(identifier)","kind":"mac-software","trackId":102,"trackName":"Editor","sellerName":"Publisher","description":"Edits documents."}
+        ]}
+        """
+
+        let result = try await AppResearch.lookup(app) { url in
+            XCTAssertEqual(url.host, "itunes.apple.com")
+            let parameters = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+            XCTAssertEqual(parameters, [
+                URLQueryItem(name: "bundleId", value: app.bundleIdentifier),
+                URLQueryItem(name: "entity", value: "macSoftware"),
+            ])
+            return Data(response.utf8)
+        }
+        let profile = try XCTUnwrap(result)
+        XCTAssertEqual(profile.title, "Editor")
+        XCTAssertEqual(profile.publisher, "Publisher")
+        XCTAssertEqual(profile.summary, "Edits documents.")
+        XCTAssertEqual(profile.sourceURL.absoluteString, "https://apps.apple.com/app/id102")
+    }
+
+    func testAppResearchFallsBackToHomebrewAndMatchesItsBundleID() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let response = """
+        {"name":["Editor"],"desc":"Edits documents.",
+         "artifacts":[{"uninstall":[{"quit":["com.other.editor","\(identifier)"]}]}]}
+        """
+
+        let result = try await AppResearch.lookup(app) { url in
+            if url.host == "itunes.apple.com" { throw URLError(.timedOut) }
+
+            XCTAssertEqual(url.host, "formulae.brew.sh")
+            XCTAssertEqual(url.path, "/api/cask/editor.json")
+            XCTAssertNil(url.query)
+            return Data(response.utf8)
+        }
+        let profile = try XCTUnwrap(result)
+        XCTAssertEqual(profile.title, "Editor")
+        XCTAssertEqual(profile.summary, "Edits documents.")
+        XCTAssertEqual(profile.sourceURL.absoluteString, "https://formulae.brew.sh/cask/editor")
+    }
+
+    func testAppResearchRejectsHomebrewNameOnlyMatch() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let response = """
+        {"name":["Editor"],"desc":"A different app.",
+         "artifacts":[{"app":["Editor.app"]},{"uninstall":[{"quit":"com.other.editor"}]}]}
+        """
+
+        let result = try await AppResearch.lookup(app) { url in
+            url.host == "itunes.apple.com" ? Data(#"{"results":[]}"#.utf8) : Data(response.utf8)
+        }
+        XCTAssertNil(result)
+    }
+
+    func testAppResearchCanMatchCasksThatPublishOnlyAPreferencesPath() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let response = """
+        {"name":["Editor"],"desc":"Edits documents.",
+         "artifacts":[{"app":["Editor.app"]},{"zap":[{"trash":"~/Library/Preferences/\(identifier).plist"}]}]}
+        """
+
+        let result = try await AppResearch.lookup(app) { url in
+            url.host == "itunes.apple.com" ? nil : Data(response.utf8)
+        }
+        XCTAssertEqual(result?.summary, "Edits documents.")
+    }
+
     func testLastOpenedLabelBuckets() throws {
         let now = Date(timeIntervalSince1970: 1_000_000)
         func label(_ seconds: TimeInterval) -> String {
@@ -615,6 +751,34 @@ final class UninstallTests: XCTestCase {
     }
 
     @MainActor
+    func testRecentlyUsedFilterUsesSixCalendarMonthsAndKeepsUnknownDates() throws {
+        try makeApp(relativePath: "Editor.app")
+        let fixture = try XCTUnwrap(scanner.discover().first)
+        let app = InstalledApp(id: fixture.id, url: fixture.url, name: fixture.name,
+                               bundleIdentifier: fixture.bundleIdentifier, identity: fixture.identity,
+                               lastOpened: nil, isProtected: false, vendorUninstaller: nil)
+        let row = AppRow(app: app, observedLaunch: nil, hasOtherInstallations: false)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2024, month: 8, day: 31)))
+        let cutoff = try XCTUnwrap(calendar.date(from: DateComponents(year: 2024, month: 2, day: 29)))
+
+        func isVisible(running: Bool = false) -> Bool {
+            AppModel.row(row, matches: .hideRecentlyUsed, isRunning: running, now: now, calendar: calendar)
+        }
+
+        XCTAssertTrue(isVisible())
+        XCTAssertFalse(isVisible(running: true))
+        row.observedLaunch = cutoff.addingTimeInterval(-1)
+        XCTAssertTrue(isVisible())
+        XCTAssertFalse(isVisible(running: true))
+        row.observedLaunch = cutoff
+        XCTAssertFalse(isVisible())
+        row.observedLaunch = now
+        XCTAssertFalse(isVisible())
+    }
+
+    @MainActor
     func testLocalRemovalClearsDuplicateFlagAndKeepsOtherFootprint() throws {
         try makeApp(relativePath: "Editor.app")
         try makeApp(relativePath: "Alternate/Editor.app")
@@ -629,6 +793,57 @@ final class UninstallTests: XCTestCase {
         XCTAssertEqual(rows.first?.footprint?.totalBytes, measured)
     }
 
+    @MainActor
+    func testPartialBatchRemovalKeepsSurvivingMeasurements() async throws {
+        try makeApp(relativePath: "A.app")
+        try makeApp(relativePath: "B.app")
+        try makeApp(relativePath: "C.app")
+        var attempts = 0
+        let model = AppModel(scanner: scanner, executeRemoval: { plan in
+            attempts += 1
+            guard attempts == 1 else {
+                return RemovalResult(moved: [], problems: ["Fixture move failed."])
+            }
+            return AppRemoval.perform(plan, moveToTrash: { url in
+                let destination = url.appendingPathExtension("moved")
+                try FileManager.default.moveItem(at: url, to: destination)
+                return destination
+            })
+        })
+        model.refresh()
+        try await waitFor { !model.isScanning }
+
+        for row in model.rows { model.setChecked(true, for: row) }
+        model.tableSelection = [try XCTUnwrap(model.rows.last).id]
+        model.prepareSelectedRemoval(relatedIDs: { _ in [] })
+        let batch = try XCTUnwrap(model.pendingBatch)
+        XCTAssertEqual(batch.plans.count, 3)
+        let first = try XCTUnwrap(batch.plans.first)
+        let survivors = model.rows.filter { $0.id != first.app.id }
+        XCTAssertEqual(survivors.count, 2)
+        XCTAssertTrue(survivors.allSatisfy { $0.footprint != nil })
+
+        model.confirmBatch(batch)
+        try await waitFor { model.receipt != nil }
+
+        XCTAssertFalse(model.isScanning)
+        XCTAssertEqual(model.rows.map(\.id), survivors.map(\.id))
+        XCTAssertEqual(model.rows.map(ObjectIdentifier.init), survivors.map(ObjectIdentifier.init))
+        XCTAssertEqual(model.completedScans, 2)
+        XCTAssertEqual(model.checkedApps, Set(survivors.map(\.id)))
+        XCTAssertEqual(model.receipt?.appsMoved, 1)
+        XCTAssertFalse(try XCTUnwrap(model.receipt).problems.isEmpty)
+    }
+
+    @MainActor
+    private func waitFor(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(condition(), "Timed out waiting for the model.")
+    }
+
     func testRemovalPlanCarriesPartialSizeAndDistinguishesUnmeasured() throws {
         try makeApp(relativePath: "Editor.app")
         let app = try XCTUnwrap(scanner.discover().first)
@@ -639,6 +854,59 @@ final class UninstallTests: XCTestCase {
         XCTAssertEqual(plan.selectedUsage?.bytes, 15)
         XCTAssertEqual(plan.selectedUsage?.isComplete, false)
         XCTAssertNil(RemovalPlan(app: app, relatedItems: []).selectedUsage)
+    }
+
+    func testMovedPathsUpdateOnlyOverlappingRelatedMeasurements() throws {
+        try makeApp(relativePath: "Editor.app")
+        let cache = library.appendingPathComponent("Caches/\(identifier)")
+        let cacheFile = cache.appendingPathComponent("data")
+        let prefs = library.appendingPathComponent("Preferences/\(identifier).plist")
+        try makeFile(at: cacheFile)
+        try makeFile(at: prefs)
+        let footprint = scanner.measure(try XCTUnwrap(scanner.discover().first))
+
+        XCTAssertNil(footprint.updatingAfterMove([cache.path + ".other"]))
+        let withoutCache = try XCTUnwrap(footprint.updatingAfterMove([cache.path]))
+        XCTAssertEqual(withoutCache.relatedItems.map(\.url.path), [prefs.path])
+        let withoutData = try XCTUnwrap(footprint.updatingAfterMove([cacheFile.path]))
+        let staleCache = try XCTUnwrap(withoutData.relatedItems.first)
+        XCTAssertEqual(staleCache.url.path, cache.path)
+        XCTAssertFalse(staleCache.canRemove)
+        XCTAssertFalse(withoutData.isComplete)
+        XCTAssertEqual(withoutData.bundle.bytes, footprint.bundle.bytes)
+    }
+
+    @MainActor
+    func testBatchQuitsSelectedAppsBeforeMovingAnyFiles() async throws {
+        try makeApp(relativePath: "Editor.app")
+        try makeApp(relativePath: "Reader.app")
+        let plans = scanner.discover().map { RemovalPlan(app: $0, relatedItems: []) }
+        var running = Set(plans.map(\.app.id))
+        let result = await AppRemoval.runBatch(plans, isInUse: { running.contains($0.app.id) }, prepare: { plan in
+            running.remove(plan.app.id)
+            return nil
+        }, execute: { plan in
+            XCTAssertTrue(running.isEmpty)
+            return RemovalResult(moved: [plan.app.url], problems: [])
+        })
+        XCTAssertEqual(result.attempted.map { $0.0.id }, plans.map(\.id))
+        XCTAssertTrue(result.problems.isEmpty)
+    }
+
+    @MainActor
+    func testBatchLeavesEveryFileInPlaceWhenAnAppWillNotQuit() async throws {
+        try makeApp(relativePath: "Editor.app")
+        try makeApp(relativePath: "Reader.app")
+        let plans = scanner.discover().map { RemovalPlan(app: $0, relatedItems: []) }
+        let problem = "App is still running"
+        let result = await AppRemoval.runBatch(plans, isInUse: { _ in false }, prepare: { plan in
+            plan.id == plans.last?.id ? problem : nil
+        }, execute: { _ in
+            XCTFail("Moves must wait until every selected app is ready")
+            return RemovalResult(moved: [], problems: [])
+        })
+        XCTAssertEqual(result.problems, [problem])
+        XCTAssertTrue(result.attempted.isEmpty)
     }
 
     @MainActor

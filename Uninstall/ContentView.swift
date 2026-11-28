@@ -36,9 +36,11 @@ struct ContentView: View {
     @State private var filter: AppFilter = .all
 
     private var visibleRows: [AppRow] {
-        model.orderedRows.filter {
+        let now = Date.now
+        let calendar = Calendar.current
+        return model.orderedRows.filter {
             appMatchesSearchTerm($0.app, search)
-                && AppModel.row($0, matches: filter, isRunning: model.isRunning($0.app))
+                && AppModel.row($0, matches: filter, isRunning: model.isRunning($0.app), now: now, calendar: calendar)
         }
     }
 
@@ -59,29 +61,26 @@ struct ContentView: View {
             }
             .frame(minWidth: 440, idealWidth: 550)
 
-            Group {
-                if model.batchSelection.count > 1 {
-                    VStack(spacing: 12) {
-                        ContentUnavailableView("\(model.batchSelection.count) Apps Selected", systemImage: "square.stack")
-                        Button("Review Batch…") { model.prepareBatch(relatedIDs: checkedFiles) }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(model.removingName != nil)
-                    }
-                } else if let row = model.selectedRow {
+            VStack(spacing: 0) {
+                if let receipt = model.receipt {
+                    receiptCard(for: receipt)
+                    Divider()
+                }
+                if !model.checkedApps.isEmpty || model.tableSelection.count > 1 {
+                    removalSelectionControls
+                    Divider()
+                }
+                if let row = model.selectedRow {
                     details(for: row)
-                } else if let lastReceipt = model.receipt {
-                    VStack(spacing: 0) {
-                        receiptCard(for: lastReceipt)
-                        Divider()
-                        ContentUnavailableView("Select an App", systemImage: "macwindow",
-                                               description: Text("Review another app’s storage and choose what to remove."))
-                    }
                 } else {
-                    ContentUnavailableView("Select an App", systemImage: "macwindow",
-                                           description: Text("Review its storage and choose what to remove."))
+                    if model.tableSelection.count <= 1 {
+                        ContentUnavailableView("Select an App", systemImage: "macwindow",
+                                               description: Text("Review its storage and choose what to remove."))
+                    }
+                    Spacer(minLength: 0)
                 }
             }
-            .frame(minWidth: 320, idealWidth: 380, maxHeight: .infinity)
+            .frame(minWidth: 320, idealWidth: 380, maxHeight: .infinity, alignment: .top)
         }
         .frame(minWidth: 770, minHeight: 470)
         .toolbar {
@@ -158,11 +157,13 @@ struct ContentView: View {
             }
         }
         .sheet(item: $model.pendingPlan) { plan in
-            RemovalReview(plan: plan, cancel: { model.pendingPlan = nil },
+            RemovalReview(plan: plan, willQuitRunningApps: model.isRunning(plan.app),
+                          cancel: { model.pendingPlan = nil },
                           confirm: { model.confirmRemoval(plan) })
         }
         .sheet(item: $model.pendingBatch) { batch in
             BatchRemovalReview(batch: batch,
+                               willQuitRunningApps: batch.plans.contains { model.isRunning($0.app) },
                                cancel: { model.pendingBatch = nil },
                                confirm: { model.confirmBatch(batch) })
         }
@@ -212,21 +213,19 @@ struct ContentView: View {
     }
 
     private var appList: some View {
-        @Bindable var model = model
         let rows = visibleRows
 
         let selection = Binding(
-            get: { model.batchSelection },
+            get: { model.tableSelection },
             set: { ids in
-                let hidden = model.batchSelection.subtracting(rows.map(\.id))
-                let selected = ids.union(hidden)
-                model.batchSelection = selected
-                model.selection = selected.count == 1 ? selected.first : nil
+                let hidden = model.tableSelection.subtracting(rows.map(\.id))
+                model.tableSelection = ids.union(hidden)
             }
         )
         return Table(rows, selection: selection, sortOrder: tableSortOrder) {
             TableColumn("App", value: \.name) { row in
                 HStack(spacing: 8) {
+                    appCheckbox(for: row)
                     AppIcon(url: row.app.url, size: 24)
                     Text(row.name).lineLimit(1)
                     if model.isRunning(row.app) {
@@ -270,10 +269,12 @@ struct ContentView: View {
         }
         .overlay {
             if rows.isEmpty {
-                if model.isScanning && model.rows.isEmpty {
+                if model.isDiscovering && model.rows.isEmpty {
                     ProgressView("Finding installed apps…")
-                } else if !search.isEmpty || filter != .all {
+                } else if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ContentUnavailableView.search(text: search)
+                } else if filter != .all, !model.rows.isEmpty {
+                    ContentUnavailableView("No Apps Match This Filter", systemImage: "line.3.horizontal.decrease.circle")
                 } else if !model.incompleteLocations.isEmpty {
                     ContentUnavailableView("Scan Incomplete", systemImage: "exclamationmark.triangle",
                                            description: Text("Some app locations couldn’t be scanned."))
@@ -284,6 +285,16 @@ struct ContentView: View {
         }
     }
 
+    private func appCheckbox(for row: AppRow) -> some View {
+        Toggle("Include \(row.name) in batch removal", isOn: Binding(
+            get: { model.checkedApps.contains(row.id) },
+            set: { model.setChecked($0, for: row) }
+        ))
+        .toggleStyle(.checkbox)
+        .labelsHidden()
+        .disabled(row.app.isProtected || model.removingName != nil)
+    }
+
     @ViewBuilder
     private func rowActions(for row: AppRow) -> some View {
         Group {
@@ -292,16 +303,6 @@ struct ContentView: View {
             Button("Copy Path") { model.copyPath(row.app) }
             if model.isRunning(row.app), !row.app.isProtected {
                 Button("Quit") { model.quit(row.app) }
-                Button("Quit and Review Removal…") {
-                    Task {
-                        if await model.quitExactCopy(row.app) {
-                            model.prepareRemoval(for: row, relatedIDs: checkedFiles(for: row))
-                        } else {
-                            model.notice = RemovalNotice(title: "Couldn’t quit \(row.app.name)",
-                                                         message: "Quit it manually before reviewing removal.")
-                        }
-                    }
-                }
             }
         }
         .disabled(model.removingName != nil)
@@ -309,17 +310,19 @@ struct ContentView: View {
 
     private var statusBar: some View {
         HStack(spacing: 8) {
-            if let removing = model.removingName {
+            if let quitting = model.quittingForRemoval {
+                ProgressView().controlSize(.small)
+                Text("Quitting \(quitting)…")
+            } else if let removing = model.removingName {
                 ProgressView().controlSize(.small)
                 Text("Moving \(removing) to Trash…")
-            } else if model.isScanning {
-                if model.rows.isEmpty {
-                    Text("Finding apps…")
-                } else {
-                    ProgressView(value: Double(model.completedScans), total: Double(model.rows.count))
-                        .frame(width: 64)
-                    Text("Measuring \(model.completedScans) of \(model.rows.count) apps…")
-                }
+            } else if model.isDiscovering {
+                Text("Finding apps…")
+            } else if model.isScanning && !model.rows.isEmpty {
+                let completed = model.completedScans
+                ProgressView(value: Double(completed), total: Double(model.rows.count))
+                    .frame(width: 64)
+                Text("Measuring \(completed) of \(model.rows.count) apps…")
             } else if let status = model.status {
                 Image(systemName: "checkmark.circle")
                     .accessibilityHidden(true)
@@ -339,15 +342,34 @@ struct ContentView: View {
         .accessibilityIdentifier("scanStatus")
     }
 
+    private var removalSelectionControls: some View {
+        let checked = model.checkedApps.count
+        let count = checked > 0 ? checked : model.tableSelection.count
+        return HStack(spacing: 10) {
+            Text(count == 1 ? "1 app selected" : "\(count) apps selected")
+                .font(.callout.weight(.medium))
+            Spacer(minLength: 0)
+            if checked > 0 {
+                Button("Clear") { model.clearCheckedApps() }
+                    .accessibilityLabel("Clear app checkboxes")
+                    .disabled(model.removingName != nil)
+            }
+            Button(count == 1 ? "Review App…" : "Review Batch…") {
+                model.prepareSelectedRemoval(relatedIDs: checkedFiles)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!model.canReviewRemoval)
+        }
+        .padding(14)
+    }
+
     private func details(for row: AppRow) -> some View {
         VStack(spacing: 0) {
-            if let lastReceipt = model.receipt {
-                receiptCard(for: lastReceipt)
-                Divider()
-            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     identityHeader(for: row)
+                    AppResearchButton(app: row.app)
+                        .id(ObjectIdentifier(row))
                     if let footprint = row.footprint {
                         storageCard(for: footprint)
                         relatedFiles(for: row, footprint: footprint)
@@ -469,7 +491,7 @@ struct ContentView: View {
         }
         if model.isRunning(row.app) {
             chips.append(AppStatusChip(title: "Running", systemImage: "play",
-                                       explanation: "Quit this app before removing it."))
+                                       explanation: "Uninstall will ask this app to quit when you confirm removal."))
         }
         if row.hasOtherInstallations {
             chips.append(AppStatusChip(title: "Duplicate install", systemImage: "rectangle.2.onrectangle",
@@ -697,7 +719,7 @@ struct ContentView: View {
     // MARK: Footer
 
     private func controls(for row: AppRow) -> some View {
-        let blocked = row.app.isProtected || model.isRunning(row.app) || model.removingName != nil
+        let blocked = row.app.isProtected || !model.canReviewRemoval
         let sharedData = row.hasOtherInstallations
         let selected = checkedFiles(for: row)
         let removeFiles = !selected.isEmpty && !sharedData
@@ -864,8 +886,115 @@ private struct AppIcon: View {
     }
 }
 
+private struct AppResearchButton: View {
+    let app: InstalledApp
+    @State private var showingResearch = false
+
+    var body: some View {
+        Button {
+            showingResearch = true
+        } label: {
+            Label("Research App…", systemImage: "magnifyingglass")
+        }
+        .controlSize(.small)
+        .popover(isPresented: $showingResearch, arrowEdge: .bottom) {
+            AppResearchPanel(app: app)
+        }
+    }
+}
+
+private struct AppResearchPanel: View {
+    let app: InstalledApp
+
+    private enum Phase {
+        case ready
+        case loading
+        case found(AppResearch.Profile)
+        case noMatch
+        case failed
+    }
+
+    @State private var phase: Phase = .ready
+    @State private var request: UUID?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(verbatim: title).font(.headline)
+            switch phase {
+            case .ready:
+                if app.bundleIdentifier == nil {
+                    Text("This app has no bundle ID to match against a public listing.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Look up this app’s name and bundle ID with Apple and Homebrew.")
+                        .foregroundStyle(.secondary)
+                    Button("Look Up Online", action: startLookup)
+                        .buttonStyle(.borderedProminent)
+                }
+            case .loading:
+                HStack {
+                    ProgressView("Looking up the app…").controlSize(.small)
+                    Spacer()
+                    Button("Cancel") {
+                        request = nil
+                        phase = .ready
+                    }
+                }
+            case .found(let profile):
+                if let publisher = profile.publisher {
+                    Text(verbatim: publisher).font(.caption).foregroundStyle(.secondary)
+                }
+                Text(verbatim: profile.summary)
+                    .lineLimit(10)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Link("View on \(profile.sourceName)", destination: profile.sourceURL)
+            case .noMatch:
+                Text("No matching description was found in the Mac App Store or Homebrew.")
+                    .foregroundStyle(.secondary)
+            case .failed:
+                Text("The lookup couldn’t finish. Check your connection and try again.")
+                    .foregroundStyle(.secondary)
+                Button("Try Again", action: startLookup)
+            }
+        }
+        .padding(16)
+        .frame(width: 350, alignment: .leading)
+        .task(id: request) {
+            guard let request else { return }
+            await lookUp(request)
+        }
+        .onDisappear {
+            request = nil
+            phase = .ready
+        }
+    }
+
+    private var title: String {
+        if case .found(let profile) = phase { return profile.title }
+        return "About \(app.name)"
+    }
+
+    private func startLookup() {
+        phase = .loading
+        request = UUID()
+    }
+
+    private func lookUp(_ requestID: UUID) async {
+        do {
+            let profile = try await AppResearch.lookup(app)
+            guard !Task.isCancelled, request == requestID else { return }
+            phase = profile.map(Phase.found) ?? .noMatch
+        } catch {
+            guard !Task.isCancelled, request == requestID else { return }
+            phase = .failed
+        }
+    }
+}
+
 private struct RemovalReview: View {
     let plan: RemovalPlan
+    let willQuitRunningApps: Bool
     let cancel: () -> Void
     let confirm: () -> Void
 
@@ -881,6 +1010,10 @@ private struct RemovalReview: View {
             }
             Text("These items will move to the Trash. Space remains in use until you empty it.")
                 .foregroundStyle(.secondary)
+            if willQuitRunningApps {
+                Text("Uninstall will ask this app to quit before moving it.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if !plan.relatedItems.isEmpty {
                 Text("Related files are matched by bundle ID. Copies outside the scanned folders may share them.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -936,6 +1069,7 @@ private struct RemovalReview: View {
 
 private struct BatchRemovalReview: View {
     let batch: RemovalBatch
+    let willQuitRunningApps: Bool
     let cancel: () -> Void
     let confirm: () -> Void
 
@@ -946,6 +1080,10 @@ private struct BatchRemovalReview: View {
                 .font(.callout).monospacedDigit()
             Text("Review every path below. Space stays in use until the Trash is emptied.")
                 .foregroundStyle(.secondary)
+            if willQuitRunningApps {
+                Text("Uninstall will ask the selected running apps to quit before moving them.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if batch.plans.contains(where: { !$0.relatedItems.isEmpty }) {
                 Text("Related files are matched by bundle ID. Copies outside scanned folders may share them.")
                     .font(.caption).foregroundStyle(.secondary)

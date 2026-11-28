@@ -58,9 +58,10 @@ struct MovedItem: Sendable {
 }
 
 struct RemovalResult: Sendable {
-    let moved: [URL]
-    let problems: [String]
+    var moved: [URL]
+    var problems: [String]
     var wasCancelled = false
+    var requiresAuthorization = false
     /// Where each moved item ended up, so the receipt can point at the result
     /// rather than at a path that no longer exists.
     var trashed: [MovedItem] = []
@@ -91,87 +92,175 @@ enum AppRemoval {
     static func runBatch(
         _ plans: [RemovalPlan],
         isInUse: (RemovalPlan) -> Bool,
-        execute: (RemovalPlan) async -> RemovalResult = { plan in
-            await Task.detached { perform(plan) }.value
-        }
+        prepare: (RemovalPlan) async -> String? = { _ in nil },
+        execute: (RemovalPlan) async -> RemovalResult = performInBackground,
+        authorize: ([RemovalPlan]) async -> BatchRemovalResult = performAuthorizedInBackground
     ) async -> BatchRemovalResult {
-        let batch = RemovalBatch(plans: plans)
-        guard !batch.hasOverlappingPaths else {
+        guard !RemovalBatch(plans: plans).hasOverlappingPaths else {
             return BatchRemovalResult(problems: ["Some selected paths overlap. Review them separately."])
         }
-        let initialProblem = await Task.detached {
-            plans.lazy.compactMap(verificationProblem).first
-        }.value
-        if let initialProblem { return BatchRemovalResult(problems: [initialProblem]) }
+        if let problem = await verifyPlans(plans) { return BatchRemovalResult(problems: [problem]) }
+        for plan in plans {
+            if let problem = await prepare(plan) { return BatchRemovalResult(problems: [problem]) }
+        }
+        if let problem = await verifyPlans(plans) { return BatchRemovalResult(problems: [problem]) }
+        if let active = plans.first(where: isInUse) {
+            return BatchRemovalResult(problems: [inUseMessage(active)])
+        }
 
         var batchResult = BatchRemovalResult()
+        var needsAuthorization: [RemovalPlan] = []
+        // Ordinary moves identify which bundles actually need administrator access.
         for plan in plans {
             if isInUse(plan) {
-                batchResult.problems.append("\(plan.app.name) or another copy started running.")
-                break
+                batchResult.problems.append(inUseMessage(plan))
+                return batchResult
             }
             let result = await execute(plan)
+            if result.requiresAuthorization {
+                needsAuthorization.append(plan)
+                continue
+            }
             batchResult.attempted.append((plan, result))
             batchResult.problems.append(contentsOf: result.problems)
             if result.wasCancelled || !result.problems.isEmpty {
                 batchResult.wasCancelled = result.wasCancelled
-                break
+                return batchResult
             }
         }
+        guard !needsAuthorization.isEmpty else { return batchResult }
+        if let active = needsAuthorization.first(where: isInUse) {
+            batchResult.problems.append(inUseMessage(active))
+            return batchResult
+        }
+        let authorized = await authorize(needsAuthorization)
+        batchResult.attempted.append(contentsOf: authorized.attempted)
+        batchResult.problems.append(contentsOf: authorized.problems)
+        batchResult.wasCancelled = authorized.wasCancelled
         return batchResult
+    }
+
+    private static func inUseMessage(_ plan: RemovalPlan) -> String {
+        "\(plan.app.name) or another copy is still running."
+    }
+
+    private static func verifyPlans(_ plans: [RemovalPlan]) async -> String? {
+        await Task.detached { plans.lazy.compactMap(verificationProblem).first }.value
+    }
+
+    static func performInBackground(_ plan: RemovalPlan) async -> RemovalResult {
+        await Task.detached { perform(plan) }.value
+    }
+
+    private static func performAuthorizedInBackground(_ plans: [RemovalPlan]) async -> BatchRemovalResult {
+        await Task.detached { performAuthorized(plans) }.value
     }
 
     static func perform(
         _ plan: RemovalPlan,
-        moveWithAuthorization: (InstalledApp) throws -> URL? = AdministratorTrash.move,
-        moveToTrash: (URL) throws -> URL? = { url in
-            var destination: NSURL?
-            try FileManager.default.trashItem(at: url, resultingItemURL: &destination)
-            return destination as URL?
-        }
+        moveToTrash: (URL) throws -> URL? = trash
     ) -> RemovalResult {
-        let app = plan.app
         if let problem = verificationProblem(plan) {
             return RemovalResult(moved: [], problems: [problem])
         }
-        let related = plan.relatedItems.compactMap { file in file.identity.map { (url: file.url, identity: $0) } }
-        let items = [(url: app.url, identity: app.identity)] + related
+        let app = plan.app
+        let items = [(url: app.url, identity: app.identity)] + relatedPaths(plan)
+        return moveItems(items, bundle: app.url, moveToTrash: moveToTrash)
+    }
 
-        var moved: [URL] = []
-        var problems: [String] = []
-        var trashed: [MovedItem] = []
-        for item in items {
-            guard isUnchanged(item.url, identity: item.identity) else {
-                problems.append(changedMessage(item.url))
-                if moved.isEmpty { break }
-                continue
+    static func performAuthorized(
+        _ plans: [RemovalPlan],
+        moveWithAuthorization: ([RemovalPlan]) throws -> (destinations: [URL], problem: String?) = AdministratorTrash.move,
+        moveToTrash: (URL) throws -> URL? = trash
+    ) -> BatchRemovalResult {
+        if let problem = plans.lazy.compactMap(verificationProblem).first {
+            return BatchRemovalResult(problems: [problem])
+        }
+        let originals = plans.map { TrashRecovery.capture($0.app.url, identity: $0.app.identity) }
+        let destinations: [URL]
+        var batchResult = BatchRemovalResult()
+        do {
+            let report = try moveWithAuthorization(plans)
+            guard report.destinations.count <= plans.count,
+                  report.problem != nil || report.destinations.count == plans.count else {
+                return BatchRemovalResult(problems: ["macOS returned an unexpected move result. Scan again to update the app list."])
             }
-
-            let original = TrashRecovery.capture(item.url, identity: item.identity)
-            do {
-                let destination: URL?
-                do {
-                    destination = try moveToTrash(item.url)
-                } catch where item.url == app.url && isPermissionError(error) {
-                    guard isUnchanged(item.url, identity: item.identity) else {
-                        return RemovalResult(moved: [], problems: [changedMessage(item.url)])
-                    }
-                    destination = try moveWithAuthorization(app)
-                }
-                let recovery = original.flatMap { TrashRecovery.record($0, trash: destination) }
-                trashed.append(MovedItem(original: item.url, trash: destination, recovery: recovery))
-                moved.append(item.url)
-            } catch {
-                if (error as NSError).domain == NSCocoaErrorDomain,
-                   (error as NSError).code == CocoaError.userCancelled.rawValue {
-                    return RemovalResult(moved: moved, problems: problems, wasCancelled: true, trashed: trashed)
-                }
-                problems.append("\(item.url.path)\n\(error.localizedDescription)")
-                if moved.isEmpty { break }
-            }
+            destinations = report.destinations
+            if let problem = report.problem { batchResult.problems.append(problem) }
+        } catch {
+            return isCancellation(error)
+                ? BatchRemovalResult(wasCancelled: true)
+                : BatchRemovalResult(problems: [error.localizedDescription])
         }
 
-        return RemovalResult(moved: moved, problems: problems, trashed: trashed)
+        // The authorized command only moves bundles. Related files use the user's
+        // permissions, and further moves stop if the command reported a failure.
+        for (index, destination) in destinations.enumerated() {
+            let plan = plans[index]
+            let original = plan.app.url
+            let recovery = originals[index].flatMap { TrashRecovery.record($0, trash: destination) }
+            let bundle = MovedItem(original: original, trash: destination, recovery: recovery)
+            var result = RemovalResult(moved: [original], problems: [], trashed: [bundle])
+            if batchResult.problems.isEmpty, !batchResult.wasCancelled {
+                let related = moveItems(relatedPaths(plan), moveToTrash: moveToTrash)
+                result.moved.append(contentsOf: related.moved)
+                result.trashed.append(contentsOf: related.trashed)
+                result.problems = related.problems
+                result.wasCancelled = related.wasCancelled
+                batchResult.problems.append(contentsOf: related.problems)
+                batchResult.wasCancelled = related.wasCancelled
+            }
+            batchResult.attempted.append((plan, result))
+        }
+        return batchResult
+    }
+
+    private static func relatedPaths(_ plan: RemovalPlan) -> [(url: URL, identity: FileIdentity)] {
+        plan.relatedItems.compactMap { file in file.identity.map { (file.url, $0) } }
+    }
+
+    private static func trash(_ url: URL) throws -> URL? {
+        var destination: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &destination)
+        return destination as URL?
+    }
+
+    private static func moveItems(
+        _ items: [(url: URL, identity: FileIdentity)],
+        bundle: URL? = nil,
+        moveToTrash: (URL) throws -> URL?
+    ) -> RemovalResult {
+        var result = RemovalResult(moved: [], problems: [])
+        for (url, identity) in items {
+            guard isUnchanged(url, identity: identity) else {
+                result.problems.append(changedMessage(url))
+                break
+            }
+
+            let original = TrashRecovery.capture(url, identity: identity)
+            do {
+                let destination = try moveToTrash(url)
+                let recovery = original.flatMap { TrashRecovery.record($0, trash: destination) }
+                result.trashed.append(MovedItem(original: url, trash: destination, recovery: recovery))
+                result.moved.append(url)
+            } catch where url == bundle && isPermissionError(error) {
+                result.requiresAuthorization = true
+                break
+            } catch {
+                if isCancellation(error) {
+                    result.wasCancelled = true
+                    break
+                }
+                result.problems.append("\(url.path)\n\(error.localizedDescription)")
+                if url == bundle { break }
+            }
+        }
+        return result
+    }
+
+    private static func isCancellation(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == NSCocoaErrorDomain && error.code == CocoaError.userCancelled.rawValue
     }
 
     private static func isUnchanged(_ url: URL, identity: FileIdentity) -> Bool {

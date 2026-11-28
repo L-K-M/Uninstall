@@ -3,37 +3,64 @@ import Foundation
 
 enum AdministratorTrash {
     enum MoveOutcome: Equatable {
-        case moved(URL?)
+        case finished([URL], problem: String?)
         case cancelled
         case failed(String)
     }
 
-    static func move(_ app: InstalledApp) throws -> URL? {
-        guard !app.isProtected, app.url.pathExtension.lowercased() == "app",
-              AppScanner.isDirectPath(app.url), AppScanner.fileIdentity(at: app.url) == app.identity
-        else {
-            throw MoveError("The app could not be verified. Scan again before removing it.")
+    private struct VerifiedPath: Encodable {
+        let path: String
+        let device: String
+        let inode: String
+        let birth: Double
+
+        init(_ url: URL, identity: FileIdentity) throws {
+            guard AppScanner.isDirectPath(url), AppScanner.fileIdentity(at: url) == identity else {
+                throw MoveError("\(url.path) changed after the scan. Scan again before removing it.")
+            }
+            path = try physicalPath(for: url)
+            device = String(identity.device)
+            inode = String(identity.inode)
+            birth = Double(identity.createdSeconds) + Double(identity.createdNanoseconds) / 1_000_000_000
         }
+    }
 
-        let trash = try FileManager.default.url(for: .trashDirectory, in: .userDomainMask,
-                                                appropriateFor: app.url, create: true)
-        guard let trashIdentity = AppScanner.fileIdentity(at: trash),
-              trashIdentity.device == app.identity.device
-        else {
-            throw MoveError("The Trash on this volume could not be verified.")
+    private struct Request: Encodable {
+        let source: VerifiedPath
+        let trash: VerifiedPath
+        let related: [VerifiedPath]
+        let alternateName: String
+
+        init(_ plan: RemovalPlan) throws {
+            let app = plan.app
+            guard !app.isProtected, app.url.pathExtension.lowercased() == "app" else {
+                throw MoveError("The app could not be verified. Scan again before removing it.")
+            }
+            source = try VerifiedPath(app.url, identity: app.identity)
+            related = try plan.relatedItems.map { item in
+                guard item.canRemove, let identity = item.identity else {
+                    throw MoveError("\(item.url.path) could not be verified.")
+                }
+                return try VerifiedPath(item.url, identity: identity)
+            }
+            let trashURL = try FileManager.default.url(for: .trashDirectory, in: .userDomainMask,
+                                                       appropriateFor: app.url, create: true)
+            guard let trashIdentity = AppScanner.fileIdentity(at: trashURL),
+                  trashIdentity.device == app.identity.device else {
+                throw MoveError("The Trash on this volume could not be verified.")
+            }
+            trash = try VerifiedPath(trashURL, identity: trashIdentity)
+            alternateName = AdministratorTrash.alternateName(for: app.url.deletingPathExtension().lastPathComponent)
         }
+    }
 
-        let sourcePath = try physicalPath(for: app.url)
-        let trashPath = try physicalPath(for: trash)
-        let stem = app.url.deletingPathExtension().lastPathComponent
-        let alternateName = alternateName(for: stem)
-        let flags = RENAME_EXCL | RENAME_NOFOLLOW_ANY
-
+    static func move(_ plans: [RemovalPlan]) throws -> (destinations: [URL], problem: String?) {
+        let requests = try plans.map(Request.init)
+        guard !requests.isEmpty else { return ([], nil) }
+        let input = String(decoding: try JSONEncoder().encode(requests), as: UTF8.self)
         let arguments = [
             "-e", authorizationScript, "--", renameScript,
-            sourcePath, trashPath, String(app.identity.device), String(app.identity.inode),
-            birthTime(app.identity), String(trashIdentity.inode), birthTime(trashIdentity),
-            String(getuid()), String(flags), String(EEXIST), alternateName,
+            input, String(getuid()), String(RENAME_EXCL | RENAME_NOFOLLOW_ANY), String(EEXIST)
         ]
 
         let process = Process()
@@ -48,8 +75,8 @@ enum AdministratorTrash {
 
         let result = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         switch outcome(processStatus: process.terminationStatus, output: result) {
-        case .moved(let destination):
-            return destination
+        case .finished(let destinations, let problem):
+            return (destinations, problem)
         case .cancelled:
             throw CocoaError(.userCancelled)
         case .failed(let message):
@@ -57,17 +84,21 @@ enum AdministratorTrash {
         }
     }
 
-    // Diagnostics can share the pipe, so a successful move is recognised by a
-    // unique sentinel line rather than by exact equality on the whole output.
+    private struct MoveReport: Decodable {
+        let destinations: [String]
+        let problem: String?
+    }
+
+    // The script reports completed moves even when a later move fails.
     static func outcome(processStatus: Int32, output: String) -> MoveOutcome {
         let lines = output.split(separator: "\n").map {
             $0.trimmingCharacters(in: .whitespaces)
         }
-        let sentinel = "UNINSTALL_MOVE_OK"
-        if processStatus == 0, let line = lines.first(where: { $0 == sentinel || $0.hasPrefix(sentinel + " ") }) {
-            let payload = Data(line.dropFirst(sentinel.count).utf8)
-            let path = try? JSONDecoder().decode(String.self, from: payload)
-            return .moved(path.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil })
+        let sentinel = "UNINSTALL_MOVES "
+        if processStatus == 0, let line = lines.first(where: { $0.hasPrefix(sentinel) }),
+           let report = try? JSONDecoder().decode(MoveReport.self, from: Data(line.dropFirst(sentinel.count).utf8)),
+           report.destinations.allSatisfy({ $0.hasPrefix("/") }) {
+            return .finished(report.destinations.map { URL(fileURLWithPath: $0) }, problem: report.problem)
         }
         if lines.contains("UNINSTALL_MOVE_CANCELLED") { return .cancelled }
         return .failed(failureMessage(output))
@@ -84,10 +115,6 @@ enum AdministratorTrash {
         let suffix = " (\(UUID().uuidString)).app"
         let base = stem.utf8.count <= 255 - suffix.utf8.count ? stem : "App"
         return base + suffix
-    }
-
-    private static func birthTime(_ identity: FileIdentity) -> String {
-        String(Double(identity.createdSeconds) + Double(identity.createdNanoseconds) / 1_000_000_000)
     }
 
     private static func physicalPath(for url: URL) throws -> String {
@@ -116,7 +143,7 @@ enum AdministratorTrash {
             set commandLine to commandLine & " " & quoted form of (contents of argumentValue)
         end repeat
         try
-            return do shell script commandLine with prompt "Uninstall needs administrator permission to move the selected app to the Trash." with administrator privileges
+            return do shell script commandLine with prompt "Uninstall needs administrator permission to move apps to the Trash." with administrator privileges
         on error messageText number errorNumber
             if errorNumber is -128 then return "UNINSTALL_MOVE_CANCELLED"
             error messageText number errorNumber
@@ -132,39 +159,59 @@ enum AdministratorTrash {
     ObjC.bindFunction("__error", ["int *", []]);
     ObjC.bindFunction("strerror", ["char *", ["int"]]);
 
-    function verifyDirectory(path, device, inode, birth, description) {
-        const attributes = $.NSFileManager.defaultManager.attributesOfItemAtPathError($(path), null);
-        if (attributes.isNil()
-            || ObjC.unwrap(attributes.objectForKey($.NSFileType)) !== "NSFileTypeDirectory"
-            || ObjC.unwrap(attributes.objectForKey($.NSFileSystemNumber).stringValue) !== device
-            || ObjC.unwrap(attributes.objectForKey($.NSFileSystemFileNumber).stringValue) !== inode
-            || Math.abs(attributes.objectForKey($.NSFileCreationDate).timeIntervalSince1970 - Number(birth)) > 0.000001) {
-            throw new Error(description + " changed after the scan.");
+    function verifyFile(file, directoryOnly) {
+        const attributes = $.NSFileManager.defaultManager.attributesOfItemAtPathError($(file.path), null);
+        const type = attributes.isNil() ? "" : ObjC.unwrap(attributes.objectForKey($.NSFileType));
+        if ((type !== "NSFileTypeDirectory" && (directoryOnly || type !== "NSFileTypeRegular"))
+            || ObjC.unwrap(attributes.objectForKey($.NSFileSystemNumber).stringValue) !== file.device
+            || ObjC.unwrap(attributes.objectForKey($.NSFileSystemFileNumber).stringValue) !== file.inode
+            || Math.abs(attributes.objectForKey($.NSFileCreationDate).timeIntervalSince1970 - file.birth) > 0.000001) {
+            throw new Error(file.path + " changed after the scan. Scan again before removing it.");
         }
         return attributes;
     }
 
-    function run(args) {
-        const [source, trash, device, appInode, appBirth, trashInode, trashBirth, uid, flags, exists, alternate] = args;
-        verifyDirectory(source, device, appInode, appBirth, "The app");
-        const trashAttributes = verifyDirectory(trash, device, trashInode, trashBirth, "The Trash");
+    function verifyRequest(request, uid) {
+        verifyFile(request.source, true);
+        request.related.forEach(item => verifyFile(item, false));
+        const trashAttributes = verifyFile(request.trash, true);
         if (ObjC.unwrap(trashAttributes.objectForKey($.NSFileOwnerAccountID).stringValue) !== uid) {
             throw new Error("The Trash does not belong to the signed-in user.");
         }
+    }
 
+    function move(request, uid, flags, exists) {
+        verifyRequest(request, uid);
+        const source = request.source.path;
+        const trash = request.trash.path;
         const originalName = source.slice(source.lastIndexOf("/") + 1);
-        if ($.renamex_np(source, trash + "/" + originalName, Number(flags)) === 0) {
-            return "UNINSTALL_MOVE_OK " + JSON.stringify(trash + "/" + originalName);
+        if ($.renamex_np(source, trash + "/" + originalName, flags) === 0) {
+            return trash + "/" + originalName;
         }
         let failure = $.__error()[0];
-        if (failure === Number(exists)) {
-            verifyDirectory(source, device, appInode, appBirth, "The app");
-            if ($.renamex_np(source, trash + "/" + alternate, Number(flags)) === 0) {
-                return "UNINSTALL_MOVE_OK " + JSON.stringify(trash + "/" + alternate);
+        if (failure === exists) {
+            verifyRequest(request, uid);
+            if ($.renamex_np(source, trash + "/" + request.alternateName, flags) === 0) {
+                return trash + "/" + request.alternateName;
             }
             failure = $.__error()[0];
         }
-        throw new Error($.strerror(failure));
+        throw new Error(source + "\n" + $.strerror(failure));
+    }
+
+    function run(args) {
+        const [input, uid, flags, exists] = args;
+        const requests = JSON.parse(input);
+        const report = { destinations: [] };
+        try {
+            requests.forEach(request => verifyRequest(request, uid));
+            for (const request of requests) {
+                report.destinations.push(move(request, uid, Number(flags), Number(exists)));
+            }
+        } catch (error) {
+            report.problem = error.message;
+        }
+        return "UNINSTALL_MOVES " + JSON.stringify(report);
     }
     """#
 }
