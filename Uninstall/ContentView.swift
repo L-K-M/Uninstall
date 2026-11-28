@@ -216,6 +216,11 @@ struct ContentView: View {
             }
             .width(min: 100, ideal: 112, max: 140)
         }
+        .contextMenu(forSelectionType: String.self) { ids in
+            if let id = ids.first, let row = rows.first(where: { $0.id == id }) {
+                rowActions(for: row)
+            }
+        }
         .overlay {
             if rows.isEmpty {
                 if model.isScanning && model.rows.isEmpty {
@@ -230,6 +235,19 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func rowActions(for row: AppRow) -> some View {
+        Group {
+            Button("Open") { model.open(row.app) }
+            Button("Reveal in Finder") { model.reveal(row.app.url) }
+            Button("Copy Path") { model.copyPath(row.app) }
+            if model.isRunning(row.app), !row.app.isProtected {
+                Button("Quit") { model.quit(row.app) }
+            }
+        }
+        .disabled(model.removingName != nil)
     }
 
     private var statusBar: some View {

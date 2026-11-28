@@ -440,6 +440,45 @@ final class AppModel {
         }
     }
 
+    func open(_ app: InstalledApp) {
+        guard removingName == nil else { return }
+        if !NSWorkspace.shared.open(app.url) {
+            notice = RemovalNotice(title: "Couldn’t open \(app.name)", message: app.url.path)
+        }
+    }
+
+    func copyPath(_ app: InstalledApp) {
+        guard removingName == nil else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(app.url.path, forType: .string)
+    }
+
+    func quit(_ app: InstalledApp) {
+        guard removingName == nil, !app.isProtected else { return }
+        Task {
+            if !(await quitExactCopy(app)) {
+                notice = RemovalNotice(title: "Couldn’t quit \(app.name)",
+                                       message: "\(app.name) is still running. Quit it manually, then try again.")
+            }
+        }
+    }
+
+    func quitExactCopy(_ app: InstalledApp) async -> Bool {
+        guard removingName == nil, !app.isProtected else { return false }
+        let matches = NSWorkspace.shared.runningApplications.filter {
+            $0.bundleURL?.resolvingSymlinksInPath().path == app.id
+        }
+        matches.forEach { $0.terminate() }
+        for _ in 0..<16 {
+            refreshRunningApps()
+            if !isRunning(app) { return true }
+            do { try await Task.sleep(for: .milliseconds(250)) }
+            catch { return false }
+        }
+        refreshRunningApps()
+        return !isRunning(app)
+    }
+
     func reveal(_ url: URL) {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
