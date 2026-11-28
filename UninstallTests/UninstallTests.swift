@@ -80,8 +80,9 @@ final class UninstallTests: XCTestCase {
             if let trashURL { try? FileManager.default.removeItem(at: trashURL as URL) }
         }
 
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: []), moveToTrash: { url in
+        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [], bundleUsage: scanner.measure(app).bundle), moveToTrash: { url in
             try FileManager.default.trashItem(at: url, resultingItemURL: &trashURL)
+            return trashURL as URL? ?? url
         })
 
         XCTAssertEqual(result.moved.map(\.path), [app.url.path])
@@ -135,8 +136,9 @@ final class UninstallTests: XCTestCase {
         try FileManager.default.moveItem(at: preferences, to: preferences.appendingPathExtension("old"))
         try makeFile(at: preferences)
 
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [item]), moveToTrash: { _ in
+        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [item], bundleUsage: scanner.measure(app).bundle), moveToTrash: { _ in
             XCTFail("A changed path must not reach the Trash operation")
+            return URL(fileURLWithPath: "/")
         })
 
         XCTAssertTrue(result.moved.isEmpty)
@@ -153,11 +155,12 @@ final class UninstallTests: XCTestCase {
         let selected = scanner.measure(app).relatedItems.filter { $0.category != .preferences }
         XCTAssertEqual(selected.count, 2)
         var attempts: [URL] = []
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: selected), moveToTrash: { url in
+        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: selected, bundleUsage: scanner.measure(app).bundle), moveToTrash: { url in
             attempts.append(url)
             if url.path.contains("/Logs/") {
                 throw CocoaError(.fileWriteNoPermission)
             }
+            return url
         })
 
         XCTAssertEqual(attempts.map(\.path), [app.url.path] + selected.map(\.url.path))
@@ -174,11 +177,13 @@ final class UninstallTests: XCTestCase {
         var authorized: [URL] = []
         var ordinary: [URL] = []
 
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [cache]), moveWithAuthorization: {
-            authorized.append($0.url)
+        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [cache], bundleUsage: scanner.measure(app).bundle), moveWithAuthorization: { appToMove in
+            authorized.append(appToMove.url)
+            return appToMove.url
         }, moveToTrash: { url in
             ordinary.append(url)
             if url == app.url { throw CocoaError(.fileWriteNoPermission) }
+            return url
         })
 
         XCTAssertEqual(authorized, [app.url])
@@ -195,7 +200,7 @@ final class UninstallTests: XCTestCase {
         let cache = try XCTUnwrap(scanner.measure(app).relatedItems.first)
         var attempted: [URL] = []
 
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [cache]), moveWithAuthorization: { appToMove in
+        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [cache], bundleUsage: scanner.measure(app).bundle), moveWithAuthorization: { appToMove in
             XCTAssertEqual(appToMove.url, app.url)
             throw CocoaError(.userCancelled)
         }, moveToTrash: { url in
@@ -215,8 +220,9 @@ final class UninstallTests: XCTestCase {
         try makeApp(relativePath: "Editor.app")
         let app = try XCTUnwrap(scanner.discover().first)
 
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: []), moveWithAuthorization: { _ in
+        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [], bundleUsage: scanner.measure(app).bundle), moveWithAuthorization: { _ in
             XCTFail("An invalid filename must not trigger administrator authentication")
+            return URL(fileURLWithPath: "/")
         }, moveToTrash: { _ in
             throw CocoaError(.fileWriteInvalidFileName)
         })
@@ -226,10 +232,62 @@ final class UninstallTests: XCTestCase {
         XCTAssertFalse(result.wasCancelled)
     }
 
+    func testRemovalReportsWhereEachItemLanded() throws {
+        try makeApp(relativePath: "Editor.app")
+        try makeFile(at: library.appendingPathComponent("Caches/\(identifier)/data"))
+        let app = try XCTUnwrap(scanner.discover().first)
+        let cache = try XCTUnwrap(scanner.measure(app).relatedItems.first { $0.category == .cache })
+        let plan = RemovalPlan(app: app, relatedItems: [cache], bundleUsage: scanner.measure(app).bundle)
+
+        let result = AppRemoval.perform(plan, moveToTrash: { url in
+            url.appendingPathExtension("trashed")
+        })
+
+        XCTAssertEqual(result.moved.map(\.path), [app.url.path, cache.url.path])
+        XCTAssertEqual(result.trashed.map(\.original.path), [app.url.path, cache.url.path])
+        XCTAssertEqual(result.trashed.map(\.trash?.path),
+                       [app.url.path + ".trashed", cache.url.path + ".trashed"])
+    }
+
+    func testRemovalKeepsTrashDestinationsWhenAuthorizationIsCancelled() throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let plan = RemovalPlan(app: app, relatedItems: [], bundleUsage: scanner.measure(app).bundle)
+
+        let result = AppRemoval.perform(plan, moveWithAuthorization: { _ in
+            throw CocoaError(.userCancelled)
+        }, moveToTrash: { url in
+            if url == app.url { throw CocoaError(.fileWriteNoPermission) }
+            return url.appendingPathExtension("trashed")
+        })
+
+        XCTAssertTrue(result.wasCancelled)
+        XCTAssertTrue(result.moved.isEmpty)
+        XCTAssertTrue(result.trashed.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: app.url.path))
+    }
+
+    func testReceiptSummaryCountsTheAppItself() throws {
+        let receipt = RemovalReceipt(appName: "Editor", icon: NSImage(), trashURL: nil,
+                                     relatedCount: 0, problems: [])
+        XCTAssertEqual(receipt.itemCount, 1)
+        XCTAssertEqual(receipt.summary, "Moved Editor to the Trash.")
+
+        let withOne = RemovalReceipt(appName: "Editor", icon: NSImage(), trashURL: nil,
+                                     relatedCount: 1, problems: [])
+        XCTAssertEqual(withOne.itemCount, 2)
+        XCTAssertEqual(withOne.summary, "Moved Editor and 1 related item to the Trash.")
+
+        let withThree = RemovalReceipt(appName: "Editor", icon: NSImage(), trashURL: nil,
+                                       relatedCount: 3, problems: [])
+        XCTAssertEqual(withThree.itemCount, 4)
+        XCTAssertEqual(withThree.summary, "Moved Editor and 3 related items to the Trash.")
+    }
+
     func testAdministratorMoveOutcomeParsesSentinelDespiteDiagnostics() {
         XCTAssertEqual(AdministratorTrash.outcome(processStatus: 0,
                                                   output: "warning\nUNINSTALL_MOVE_OK\n"),
-                       .moved)
+                       .moved(nil))
         XCTAssertEqual(AdministratorTrash.outcome(processStatus: 1,
                                                   output: "boom\nUNINSTALL_MOVE_OK"),
                        .failed("boom\nUNINSTALL_MOVE_OK"))
@@ -243,6 +301,25 @@ final class UninstallTests: XCTestCase {
                        .failed("boom"))
         XCTAssertEqual(AdministratorTrash.outcome(processStatus: 0, output: ""),
                        .failed("macOS could not complete the authorized move to Trash."))
+    }
+
+    func testAdministratorMoveReportsDestinationWithLineBreaks() throws {
+        let path = "/Trash/Editor\nSecond\tLine.app"
+        let encoded = String(decoding: try JSONEncoder().encode(path), as: UTF8.self)
+        XCTAssertEqual(
+            AdministratorTrash.outcome(processStatus: 0, output: "warning\nUNINSTALL_MOVE_OK \(encoded)\n"),
+            .moved(URL(fileURLWithPath: path))
+        )
+    }
+
+    func testRemovalReportsMoveEvenWithoutTrashDestination() throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [], bundleUsage: nil),
+                                        moveToTrash: { _ in nil })
+        XCTAssertEqual(result.moved, [app.url])
+        XCTAssertNil(result.trashed.first?.trash)
+        XCTAssertTrue(result.problems.isEmpty)
     }
 
     func testAlternateTrashNameStaysWithinNameLimit() {
@@ -535,6 +612,33 @@ final class UninstallTests: XCTestCase {
         let protectedRow = AppRow(app: protected, observedLaunch: nil, hasOtherInstallations: false)
         XCTAssertTrue(AppModel.row(protectedRow, matches: .protectedApps, isRunning: false))
         XCTAssertFalse(AppModel.row(protectedRow, matches: .removable, isRunning: false))
+    }
+
+    @MainActor
+    func testLocalRemovalClearsDuplicateFlagAndKeepsOtherFootprint() throws {
+        try makeApp(relativePath: "Editor.app")
+        try makeApp(relativePath: "Alternate/Editor.app")
+        let copies = scanner.discover()
+        XCTAssertEqual(copies.count, 2)
+        var rows = copies.map { AppRow(app: $0, observedLaunch: nil, hasOtherInstallations: true) }
+        rows[1].footprint = scanner.measure(copies[1])
+        let measured = rows[1].footprint?.totalBytes
+        AppModel.removeRow(copies[0], from: &rows)
+        XCTAssertEqual(rows.map(\.id), [copies[1].id])
+        XCTAssertEqual(rows.first?.hasOtherInstallations, false)
+        XCTAssertEqual(rows.first?.footprint?.totalBytes, measured)
+    }
+
+    func testRemovalPlanCarriesPartialSizeAndDistinguishesUnmeasured() throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let item = RelatedItem(url: app.url, category: .cache, identity: app.identity,
+                               usage: DiskUsage(bytes: 5, isComplete: false))
+        let bundle = DiskUsage(bytes: 10, isComplete: true)
+        let plan = RemovalPlan(app: app, relatedItems: [item], bundleUsage: bundle)
+        XCTAssertEqual(plan.selectedUsage?.bytes, 15)
+        XCTAssertEqual(plan.selectedUsage?.isComplete, false)
+        XCTAssertNil(RemovalPlan(app: app, relatedItems: []).selectedUsage)
     }
 
     @discardableResult

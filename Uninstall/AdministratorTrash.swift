@@ -3,12 +3,12 @@ import Foundation
 
 enum AdministratorTrash {
     enum MoveOutcome: Equatable {
-        case moved
+        case moved(URL?)
         case cancelled
         case failed(String)
     }
 
-    static func move(_ app: InstalledApp) throws {
+    static func move(_ app: InstalledApp) throws -> URL? {
         guard !app.isProtected, app.url.pathExtension.lowercased() == "app",
               AppScanner.isDirectPath(app.url), AppScanner.fileIdentity(at: app.url) == app.identity
         else {
@@ -48,8 +48,8 @@ enum AdministratorTrash {
 
         let result = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         switch outcome(processStatus: process.terminationStatus, output: result) {
-        case .moved:
-            return
+        case .moved(let destination):
+            return destination
         case .cancelled:
             throw CocoaError(.userCancelled)
         case .failed(let message):
@@ -63,7 +63,12 @@ enum AdministratorTrash {
         let lines = output.split(separator: "\n").map {
             $0.trimmingCharacters(in: .whitespaces)
         }
-        if lines.contains("UNINSTALL_MOVE_OK"), processStatus == 0 { return .moved }
+        let sentinel = "UNINSTALL_MOVE_OK"
+        if processStatus == 0, let line = lines.first(where: { $0 == sentinel || $0.hasPrefix(sentinel + " ") }) {
+            let payload = Data(line.dropFirst(sentinel.count).utf8)
+            let path = try? JSONDecoder().decode(String.self, from: payload)
+            return .moved(path.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil })
+        }
         if lines.contains("UNINSTALL_MOVE_CANCELLED") { return .cancelled }
         return .failed(failureMessage(output))
     }
@@ -149,13 +154,13 @@ enum AdministratorTrash {
 
         const originalName = source.slice(source.lastIndexOf("/") + 1);
         if ($.renamex_np(source, trash + "/" + originalName, Number(flags)) === 0) {
-            return "UNINSTALL_MOVE_OK";
+            return "UNINSTALL_MOVE_OK " + JSON.stringify(trash + "/" + originalName);
         }
         let failure = $.__error()[0];
         if (failure === Number(exists)) {
             verifyDirectory(source, device, appInode, appBirth, "The app");
             if ($.renamex_np(source, trash + "/" + alternate, Number(flags)) === 0) {
-                return "UNINSTALL_MOVE_OK";
+                return "UNINSTALL_MOVE_OK " + JSON.stringify(trash + "/" + alternate);
             }
             failure = $.__error()[0];
         }

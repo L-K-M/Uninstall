@@ -54,6 +54,13 @@ struct ContentView: View {
             Group {
                 if let row = model.selectedRow {
                     details(for: row)
+                } else if let lastReceipt = model.receipt {
+                    VStack(spacing: 0) {
+                        receiptCard(for: lastReceipt)
+                        Divider()
+                        ContentUnavailableView("Select an App", systemImage: "macwindow",
+                                               description: Text("Review another app’s storage and choose what to remove."))
+                    }
                 } else {
                     ContentUnavailableView("Select an App", systemImage: "macwindow",
                                            description: Text("Review its storage and choose what to remove."))
@@ -282,6 +289,10 @@ struct ContentView: View {
 
     private func details(for row: AppRow) -> some View {
         VStack(spacing: 0) {
+            if let lastReceipt = model.receipt {
+                receiptCard(for: lastReceipt)
+                Divider()
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     identityHeader(for: row)
@@ -300,6 +311,67 @@ struct ContentView: View {
             controls(for: row)
                 .padding(14)
         }
+    }
+
+    /// What the last removal did, with a way to look at the result. Partial
+    /// failures come first and read as a warning, not a celebration.
+    private func receiptCard(for receipt: RemovalReceipt) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(nsImage: receipt.icon)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 32, height: 32)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                if !receipt.problems.isEmpty {
+                    // Failures first: a card that opens with a green tick and buries
+                    // the problem under it reads as a success.
+                    Label(receipt.problems.count == 1 ? "One file couldn’t be moved"
+                                                      : "\(receipt.problems.count) files couldn’t be moved",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.orange)
+                    ForEach(receipt.problems, id: \.self) { problem in
+                        Text(problem)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                    }
+                    Text(receipt.summary).font(.caption)
+                } else {
+                    Label(receipt.summary, systemImage: "checkmark.circle.fill")
+                        .font(.callout.weight(.medium))
+                }
+                Text("Files go to the Trash, where you can restore them. "
+                    + "Empty the Trash to reclaim the space.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button("Open Trash") { model.openTrash() }
+                        .controlSize(.small)
+                    Button("Reveal in Finder") {
+                        if let trashURL = receipt.trashURL {
+                            model.reveal(trashURL)
+                        } else {
+                            model.openTrash()
+                        }
+                    }
+                    .controlSize(.small)
+                    .help(receipt.trashURL == nil
+                          ? "The Trash destination was not reported; opening the Trash instead."
+                          : "Show the app in the Trash")
+                    Spacer(minLength: 0)
+                    Button("Dismiss") { model.receipt = nil }
+                        .controlSize(.small)
+                        .buttonStyle(.borderless)
+                }
+                .padding(.top, 3)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(receipt.problems.isEmpty ? Color.accentColor.opacity(0.08) : Color.orange.opacity(0.1))
     }
 
     // MARK: Identity header
@@ -665,6 +737,7 @@ struct ContentView: View {
     private func scan(includingContainers: Bool) {
         guard model.pendingPlan == nil, model.removingName == nil else { return }
         partialApprovalsByApp.removeAll()
+        model.receipt = nil
         model.refresh(includingContainers: includingContainers)
     }
 
@@ -723,14 +796,25 @@ private struct RemovalReview: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Move \(plan.app.name) to Trash?").font(.title2.weight(.semibold))
-            Text("The items below will move to the Trash.")
+            HStack(alignment: .top, spacing: 12) {
+                AppIcon(url: plan.app.url, size: 44)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Move \(plan.app.name) to Trash?").font(.title2.weight(.semibold))
+                    Text("\(itemCountLabel(plan.relatedItems.count + 1)) · \(reviewedTotal(plan))")
+                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            Text("These items will move to the Trash. Space remains in use until you empty it.")
                 .foregroundStyle(.secondary)
+            if !plan.relatedItems.isEmpty {
+                Text("Related files are matched by bundle ID. Copies outside the scanned folders may share them.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    reviewedItem(plan.app.name, url: plan.app.url)
+                    reviewedItem(plan.app.name, url: plan.app.url, usage: plan.bundleUsage)
                     ForEach(plan.relatedItems) { item in
-                        reviewedItem(item.category.rawValue, url: item.url)
+                        reviewedItem(item.category.rawValue, url: item.url, usage: item.usage)
                         if let note = item.category.note {
                             Text(note).font(.caption).foregroundStyle(.secondary)
                         }
@@ -752,12 +836,24 @@ private struct RemovalReview: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func reviewedItem(_ name: String, url: URL) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(name).fontWeight(.medium)
-            Text(displayedPath(url))
-                .font(.caption).foregroundStyle(.secondary)
-                .textSelection(.enabled)
+    private func itemCountLabel(_ count: Int) -> String {
+        count == 1 ? "1 item" : "\(count) items"
+    }
+
+    private func reviewedTotal(_ plan: RemovalPlan) -> String {
+        plan.selectedUsage.map(diskSize) ?? "Not measured"
+    }
+
+    private func reviewedItem(_ name: String, url: URL, usage: DiskUsage?) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).fontWeight(.medium)
+                Text(displayedPath(url))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 8)
+            Text(usage.map(diskSize) ?? "Not measured").font(.caption).monospacedDigit()
         }
     }
 }

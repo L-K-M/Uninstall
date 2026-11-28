@@ -192,6 +192,28 @@ enum AppFilter: String, CaseIterable, Sendable, Identifiable {
     }
 }
 
+/// What the last removal actually did, so the app can close the loop.
+struct RemovalReceipt: Identifiable {
+    let id = UUID()
+    let appName: String
+    /// The app's icon, captured before the move: the bundle is gone afterwards.
+    let icon: NSImage
+    /// Where the app bundle landed in the Trash, if the move reported it.
+    let trashURL: URL?
+    let relatedCount: Int
+    let problems: [String]
+
+    var itemCount: Int { relatedCount + 1 }
+
+    var summary: String {
+        switch relatedCount {
+        case 0: "Moved \(appName) to the Trash."
+        case 1: "Moved \(appName) and 1 related item to the Trash."
+        default: "Moved \(appName) and \(relatedCount) related items to the Trash."
+        }
+    }
+}
+
 struct RemovalNotice: Identifiable {
     let id = UUID()
     let title: String
@@ -213,6 +235,7 @@ final class AppModel {
     var selection: String?
     var pendingPlan: RemovalPlan?
     var notice: RemovalNotice?
+    var receipt: RemovalReceipt?
 
     @ObservationIgnored private let scanner = AppScanner.standard
     @ObservationIgnored private var scanTask: Task<Void, Never>?
@@ -271,7 +294,7 @@ final class AppModel {
         refresh()
     }
 
-    func refresh(includingContainers: Bool? = nil) {
+    func refresh(includingContainers: Bool? = nil, preservingStatus: Bool = false) {
         guard removingName == nil, pendingPlan == nil else { return }
         if let includingContainers { includeContainers = includingContainers }
         scanTask?.cancel()
@@ -280,7 +303,7 @@ final class AppModel {
         frozenRowRanks = Dictionary(uniqueKeysWithValues: orderedRows.enumerated().map { ($0.element.id, $0.offset) })
         isScanning = true
         completedScans = 0
-        status = nil
+        if !preservingStatus { status = nil }
         refreshRunningApps()
         let scanner = scanner
         let includeContainers = includeContainers
@@ -379,7 +402,8 @@ final class AppModel {
         let related = current.hasOtherInstallations || !hasCompleteDiscovery ? [] : (current.footprint?.relatedItems ?? []).filter {
             relatedIDs.contains($0.id) && $0.canRemove
         }
-        pendingPlan = RemovalPlan(app: row.app, relatedItems: related)
+        receipt = nil
+        pendingPlan = RemovalPlan(app: current.app, relatedItems: related, bundleUsage: current.footprint?.bundle)
     }
 
     func confirmRemoval(_ plan: RemovalPlan) {
@@ -407,6 +431,8 @@ final class AppModel {
             return
         }
 
+        let icon = IconCache.icon(for: app.url)
+        let canUpdateRowsLocally = hasCompleteDiscovery && !isScanning
         removingName = app.name
         status = nil
         scanGeneration = UUID()
@@ -421,23 +447,39 @@ final class AppModel {
             }
             removingName = nil
             if let result {
-                if !result.problems.isEmpty {
-                    let title = result.moved.isEmpty ? "Couldn’t move \(app.name) to Trash" : "Some files couldn’t be moved"
-                    notice = RemovalNotice(title: title, message: result.problems.joined(separator: "\n\n"))
-                }
-                if !result.moved.isEmpty {
-                    let count = result.moved.count - 1
-                    status = switch count {
-                    case 0: "Moved \(app.name) to Trash."
-                    case 1: "Moved \(app.name) and 1 related item to Trash."
-                    default: "Moved \(app.name) and \(count) related items to Trash."
+                if result.moved.contains(app.url) {
+                    let failures = result.problems + (result.wasCancelled ? ["Removal was canceled after some items moved."] : [])
+                    receipt = RemovalReceipt(appName: app.name, icon: icon,
+                                              trashURL: result.trashed.first { $0.original == app.url }?.trash,
+                                              relatedCount: result.moved.count - 1, problems: failures)
+                    if canUpdateRowsLocally && failures.isEmpty {
+                        removeRowsAfterSuccessfulRemoval(app)
+                        return
                     }
+                } else if !result.problems.isEmpty {
+                    notice = RemovalNotice(title: "Couldn’t move \(app.name) to Trash",
+                                           message: result.problems.joined(separator: "\\n\\n"))
                 } else if result.wasCancelled {
                     status = "Removal canceled."
                 }
             }
-            refresh()
+            refresh(preservingStatus: true)
         }
+    }
+
+    private func removeRowsAfterSuccessfulRemoval(_ app: InstalledApp) {
+        Self.removeRow(app, from: &rows)
+        if selection == app.id { selection = nil }
+        completedScans = rows.count
+        refreshRunningApps()
+        pruneObservedLaunches()
+    }
+
+    static func removeRow(_ app: InstalledApp, from rows: inout [AppRow]) {
+        rows.removeAll { $0.id == app.id }
+        guard let identifier = app.bundleIdentifier?.lowercased() else { return }
+        let remaining = rows.filter { $0.app.bundleIdentifier?.lowercased() == identifier }
+        for row in remaining { row.hasOtherInstallations = remaining.count > 1 }
     }
 
     func open(_ app: InstalledApp) {
@@ -481,6 +523,20 @@ final class AppModel {
 
     func reveal(_ url: URL) {
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    /// Opens the user's Trash so they can see what was moved and restore it.
+    func openTrash() {
+        guard let trash = try? FileManager.default.url(for: .trashDirectory, in: .userDomainMask,
+                                                       appropriateFor: nil, create: false)
+        else {
+            notice = RemovalNotice(title: "Couldn’t open the Trash",
+                                   message: "Open the Trash in the Dock instead.")
+            return
+        }
+        if !NSWorkspace.shared.open(trash) {
+            notice = RemovalNotice(title: "Couldn’t open the Trash", message: trash.path)
+        }
     }
 
     func openVendorUninstaller(for row: AppRow) {
