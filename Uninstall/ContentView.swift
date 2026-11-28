@@ -338,6 +338,7 @@ struct ContentView: View {
     /// decided and its category is selected by default. Items the user unchecked stay
     /// unchecked, and items a later scan discovers pick up their category default.
     private func checkedFiles(for row: AppRow) -> Set<String> {
+        guard model.hasCompleteDiscovery, !row.hasOtherInstallations, !row.app.isProtected else { return [] }
         let items = row.footprint?.relatedItems ?? []
         let checked = checkedByApp[row.id] ?? []
         let unchecked = uncheckedByApp[row.id] ?? []

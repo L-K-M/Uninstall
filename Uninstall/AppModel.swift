@@ -228,10 +228,11 @@ final class AppModel {
     }
 
     func prepareRemoval(for row: AppRow, relatedIDs: Set<String>) {
-        guard !row.app.isProtected, removingName == nil, pendingPlan == nil,
-              !isRunning(row.app), rows.contains(where: { $0.id == row.id && $0.app.identity == row.app.identity })
+        guard removingName == nil, pendingPlan == nil,
+              let current = rows.first(where: { $0.id == row.id && $0.app.identity == row.app.identity }),
+              !current.app.isProtected, !isRunning(current.app)
         else { return }
-        let related = row.hasOtherInstallations || !hasCompleteDiscovery ? [] : (row.footprint?.relatedItems ?? []).filter {
+        let related = current.hasOtherInstallations || !hasCompleteDiscovery ? [] : (current.footprint?.relatedItems ?? []).filter {
             relatedIDs.contains($0.id) && $0.canRemove
         }
         pendingPlan = RemovalPlan(app: row.app, relatedItems: related)
@@ -305,7 +306,7 @@ final class AppModel {
 
 enum ScanCoordinator {
     static func discover(_ scanner: AppScanner) async -> AppDiscovery {
-        let work = Task.detached(priority: .userInitiated) { scanner.discoverWithDiagnostics() }
+        let work = Task.detached(priority: .userInitiated) { await scanner.discoverConcurrently() }
         return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
     }
 
@@ -336,7 +337,7 @@ enum ScanCoordinator {
                 guard !Task.isCancelled else { return }
                 enqueueNext()
                 pending.append(result)
-                if pending.count >= 8 || ContinuousClock.now - lastFlush >= .milliseconds(50) {
+                if result.0 == order.first || pending.count >= 8 || ContinuousClock.now - lastFlush >= .milliseconds(50) {
                     await publish(pending)
                     pending.removeAll(keepingCapacity: true)
                     lastFlush = ContinuousClock.now
