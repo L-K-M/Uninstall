@@ -598,6 +598,23 @@ final class UninstallTests: XCTestCase {
         XCTAssertFalse(footprint.isComplete)
     }
 
+    func testAppWebSearchEncodesTheNameAndOptionalBundleID() throws {
+        try makeApp(relativePath: "Editor.app")
+        let fixture = try XCTUnwrap(scanner.discover().first)
+        for bundleID in [fixture.bundleIdentifier, nil] {
+            let app = InstalledApp(id: fixture.id, url: fixture.url, name: "C++ & Notes",
+                                   bundleIdentifier: bundleID, identity: fixture.identity,
+                                   lastOpened: nil, isProtected: false, vendorUninstaller: nil)
+            let url = try XCTUnwrap(AppResearch.webSearchURL(for: app))
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let query = ["C++ & Notes", bundleID, "macOS app"].compactMap { $0 }.joined(separator: " ")
+            XCTAssertEqual(components?.scheme, "https")
+            XCTAssertEqual(components?.host, "duckduckgo.com")
+            XCTAssertEqual(components?.queryItems, [URLQueryItem(name: "q", value: query)])
+            XCTAssertTrue(url.absoluteString.contains("C%2B%2B"))
+        }
+    }
+
     func testAppResearchSkipsRequestsWithoutABundleID() async throws {
         try makeApp(relativePath: "Editor.app")
         let fixture = try XCTUnwrap(scanner.discover().first)

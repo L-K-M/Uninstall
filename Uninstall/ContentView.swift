@@ -957,6 +957,12 @@ private struct AppResearchPanel: View {
                     .foregroundStyle(.secondary)
                 Button("Try Again", action: startLookup)
             }
+            if let url = AppResearch.webSearchURL(for: app) {
+                Link(destination: url) {
+                    Label("Search the Web", systemImage: "arrow.up.right.square")
+                }
+                .help("Search DuckDuckGo in your browser using this app’s name and bundle ID")
+            }
         }
         .padding(16)
         .frame(width: 350, alignment: .leading)
