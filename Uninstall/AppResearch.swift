@@ -9,6 +9,33 @@ enum AppResearch {
         let sourceURL: URL
     }
 
+    enum Identification {
+        case catalog(Profile)
+        case summary(AIAppResearch.Summary, AIResearchProvider)
+    }
+
+    @MainActor
+    static func identify(
+        _ app: InstalledApp,
+        lookupCatalog: (InstalledApp) async throws -> Profile? = { try await lookup($0) },
+        summarize: () async throws -> (AIAppResearch.Summary, AIResearchProvider)
+    ) async throws -> Identification {
+        let profile: Profile?
+        do {
+            profile = try await lookupCatalog(app)
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
+            profile = nil
+        }
+
+        try Task.checkCancellation()
+        if let profile { return .catalog(profile) }
+        let (summary, provider) = try await summarize()
+        return .summary(summary, provider)
+    }
+
     static func lookup(
         _ app: InstalledApp,
         load: @Sendable (URL) async throws -> Data? = fetch

@@ -705,6 +705,60 @@ final class UninstallTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAppIdentificationUsesCatalogResultWithoutRequestingAI() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let url = try XCTUnwrap(URL(string: "https://apps.apple.com/app/id102"))
+        let profile = AppResearch.Profile(title: "Editor", publisher: nil, summary: "Edits documents.",
+                                          sourceName: "Mac App Store", sourceURL: url)
+
+        let result = try await AppResearch.identify(app, lookupCatalog: { _ in profile }) {
+            XCTFail("A catalog match must never issue a paid AI request")
+            throw AIAppResearch.Failure.unavailable
+        }
+
+        guard case .catalog(let matched) = result else { return XCTFail("Expected a catalog result") }
+        XCTAssertEqual(matched, profile)
+    }
+
+    @MainActor
+    func testAppIdentificationRequestsAIOnceWhenCatalogCannotSupplyAProfile() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let url = try XCTUnwrap(URL(string: "https://editor.example/guide"))
+        let summary = AIAppResearch.Summary(explanation: "Edits documents.", sources: [url])
+
+        for catalogError in [nil, URLError(.timedOut)] {
+            var calls = 0
+            let result = try await AppResearch.identify(app, lookupCatalog: { _ in
+                if let catalogError { throw catalogError }
+                return nil
+            }) {
+                calls += 1
+                return (summary, .venice)
+            }
+            guard case .summary(let matched, let provider) = result else { return XCTFail("Expected an AI result") }
+            XCTAssertEqual(matched, summary)
+            XCTAssertEqual(provider, .venice)
+            XCTAssertEqual(calls, 1)
+        }
+    }
+
+    @MainActor
+    func testAppIdentificationDoesNotRequestAIAfterCancellation() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+
+        do {
+            _ = try await AppResearch.identify(app, lookupCatalog: { _ in throw URLError(.cancelled) }) {
+                XCTFail("Cancellation must never start a paid AI request")
+                throw AIAppResearch.Failure.unavailable
+            }
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+    }
+
     func testAppResearchSkipsRequestsWithoutABundleID() async throws {
         try makeApp(relativePath: "Editor.app")
         let fixture = try XCTUnwrap(scanner.discover().first)
