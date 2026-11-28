@@ -16,9 +16,11 @@ extension Notification.Name {
 
 @main
 struct UninstallApp: App {
+    @State private var research = AppResearchSession()
+
     var body: some Scene {
         Window("Uninstall", id: "uninstall") {
-            ContentView()
+            ContentView(research: research)
         }
         .defaultSize(width: 960, height: 620)
         .windowResizability(.contentMinSize)

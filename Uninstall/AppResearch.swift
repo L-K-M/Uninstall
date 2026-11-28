@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 enum AppResearch {
     struct Profile: Equatable, Sendable {
@@ -7,33 +8,6 @@ enum AppResearch {
         let summary: String
         let sourceName: String
         let sourceURL: URL
-    }
-
-    enum Identification {
-        case catalog(Profile)
-        case summary(AIAppResearch.Summary, AIResearchProvider)
-    }
-
-    @MainActor
-    static func identify(
-        _ app: InstalledApp,
-        lookupCatalog: (InstalledApp) async throws -> Profile? = { try await lookup($0) },
-        summarize: () async throws -> (AIAppResearch.Summary, AIResearchProvider)
-    ) async throws -> Identification {
-        let profile: Profile?
-        do {
-            profile = try await lookupCatalog(app)
-        } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled {
-                throw CancellationError()
-            }
-            profile = nil
-        }
-
-        try Task.checkCancellation()
-        if let profile { return .catalog(profile) }
-        let (summary, provider) = try await summarize()
-        return .summary(summary, provider)
     }
 
     static func lookup(
@@ -225,5 +199,120 @@ enum AppResearch {
         if status == 404 { return nil }
         guard status == 200 else { throw URLError(.badServerResponse) }
         return data
+    }
+}
+
+@MainActor
+@Observable
+final class AppResearchSession {
+    enum Phase: Equatable {
+        case idle
+        case lookingUp
+        case catalog(AppResearch.Profile)
+        case needsSummary
+        case catalogUnavailable
+        case summarizing
+        case summary(AIAppResearch.Summary, AIResearchProvider)
+        case needsKey(AIResearchProvider, String)
+        case failed(String)
+    }
+
+    struct Subject: Equatable {
+        let id: String
+        private let identity: FileIdentity
+        private let name: String
+        private let bundleIdentifier: String?
+        private let version: String?
+
+        init(_ app: InstalledApp) {
+            id = app.id
+            identity = app.identity
+            name = app.name
+            bundleIdentifier = app.bundleIdentifier
+            version = app.version
+        }
+    }
+
+    private struct Entry {
+        let subject: Subject
+        var phase: Phase
+        var task: Task<Void, Never>?
+    }
+
+    private var entries: [String: Entry] = [:]
+    private let lookup: (InstalledApp) async throws -> AppResearch.Profile?
+    private let requestSummary: (InstalledApp, AIResearchProvider) async throws -> AIAppResearch.Summary
+
+    init(
+        lookup: @escaping (InstalledApp) async throws -> AppResearch.Profile? = { try await AppResearch.lookup($0) },
+        requestSummary: @escaping (InstalledApp, AIResearchProvider) async throws -> AIAppResearch.Summary = {
+            let key = try AIResearchKeychain.load(for: $1)
+            return try await AIAppResearch.summarize($0, provider: $1, apiKey: key)
+        }
+    ) {
+        self.lookup = lookup
+        self.requestSummary = requestSummary
+    }
+
+    func phase(for app: InstalledApp) -> Phase {
+        let subject = Subject(app)
+        guard let entry = entries[subject.id], entry.subject == subject else { return .idle }
+        return entry.phase
+    }
+
+    func lookUpIfNeeded(_ app: InstalledApp) {
+        guard phase(for: app) == .idle else { return }
+        start(.lookingUp, for: Subject(app)) { [lookup] in
+            do {
+                if let profile = try await lookup(app) { return .catalog(profile) }
+                return .needsSummary
+            } catch {
+                return .catalogUnavailable
+            }
+        }
+    }
+
+    func summarize(_ app: InstalledApp, provider: AIResearchProvider) {
+        switch phase(for: app) {
+        case .needsSummary, .catalogUnavailable, .needsKey, .failed: break
+        default: return
+        }
+
+        start(.summarizing, for: Subject(app)) { [requestSummary] in
+            do {
+                return .summary(try await requestSummary(app, provider), provider)
+            } catch is CancellationError {
+                return .needsSummary
+            } catch let failure as AIAppResearch.Failure {
+                let message = failure.message(for: provider)
+                switch failure {
+                case .missingKey, .rejectedKey: return .needsKey(provider, message)
+                default: return .failed(message)
+                }
+            } catch {
+                return .failed((error as? LocalizedError)?.errorDescription
+                               ?? AIAppResearch.Failure.unavailable.message(for: provider))
+            }
+        }
+    }
+
+    func cancelSummary(_ app: InstalledApp) {
+        guard phase(for: app) == .summarizing, var entry = entries[app.id] else { return }
+        entry.task?.cancel()
+        entry.task = nil
+        entry.phase = .needsSummary
+        entries[app.id] = entry
+    }
+
+    private func start(_ phase: Phase, for subject: Subject, operation: @escaping () async -> Phase) {
+        entries[subject.id]?.task?.cancel()
+        // Tasks belong to the session so leaving the details pane does not cancel a lookup.
+        let task = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let result = await operation()
+            guard !Task.isCancelled else { return }
+            self?.entries[subject.id] = Entry(subject: subject, phase: result)
+        }
+        entries[subject.id] = Entry(subject: subject, phase: phase, task: task)
     }
 }
