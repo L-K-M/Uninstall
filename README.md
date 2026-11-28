@@ -5,7 +5,7 @@
 
 **Latest release:** v<!-- version -->1.0.0<!-- /version --> · [Download](https://github.com/L-K-M/Uninstall/releases/latest)
 
-Uninstall is a native macOS app for reviewing installed apps and moving them to the Trash. Sort by total size or last opened. Click an app’s row to inspect its related files, or check several apps and choose **Review Batch**. The confirmation sheet lists every path selected to move. When moving the app bundle requires administrator access, macOS handles authentication.
+Uninstall is a native macOS app for reviewing installed apps and moving them to the Trash. Sort by total size or last opened. Click an app’s row to inspect its related files, or check several apps and choose **Review Batch**. The confirmation sheet lists every path selected to move. After you confirm, Uninstall asks any running apps in the selection to quit. macOS asks for administrator access once per removal if any selected app bundles require it.
 
 ## Run locally
 

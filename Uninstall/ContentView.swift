@@ -155,11 +155,13 @@ struct ContentView: View {
             }
         }
         .sheet(item: $model.pendingPlan) { plan in
-            RemovalReview(plan: plan, cancel: { model.pendingPlan = nil },
+            RemovalReview(plan: plan, willQuitRunningApps: model.isRunning(plan.app),
+                          cancel: { model.pendingPlan = nil },
                           confirm: { model.confirmRemoval(plan) })
         }
         .sheet(item: $model.pendingBatch) { batch in
             BatchRemovalReview(batch: batch,
+                               willQuitRunningApps: batch.plans.contains { model.isRunning($0.app) },
                                cancel: { model.pendingBatch = nil },
                                confirm: { model.confirmBatch(batch) })
         }
@@ -280,14 +282,13 @@ struct ContentView: View {
     }
 
     private func appCheckbox(for row: AppRow) -> some View {
-        let isChecked = model.checkedApps.contains(row.id)
-        return Toggle("Include \(row.name) in batch removal", isOn: Binding(
+        Toggle("Include \(row.name) in batch removal", isOn: Binding(
             get: { model.checkedApps.contains(row.id) },
             set: { model.setChecked($0, for: row) }
         ))
         .toggleStyle(.checkbox)
         .labelsHidden()
-        .disabled(row.app.isProtected || model.removingName != nil || (!isChecked && model.isRunning(row.app)))
+        .disabled(row.app.isProtected || model.removingName != nil)
     }
 
     @ViewBuilder
@@ -298,17 +299,6 @@ struct ContentView: View {
             Button("Copy Path") { model.copyPath(row.app) }
             if model.isRunning(row.app), !row.app.isProtected {
                 Button("Quit") { model.quit(row.app) }
-                Button("Quit and Review Removal…") {
-                    Task {
-                        if await model.quitExactCopy(row.app) {
-                            model.prepareRemoval(for: row, relatedIDs: checkedFiles(for: row))
-                        } else {
-                            model.notice = RemovalNotice(title: "Couldn’t quit \(row.app.name)",
-                                                         message: "Quit it manually before reviewing removal.")
-                        }
-                    }
-                }
-                .disabled(!model.canReviewRemoval)
             }
         }
         .disabled(model.removingName != nil)
@@ -316,7 +306,10 @@ struct ContentView: View {
 
     private var statusBar: some View {
         HStack(spacing: 8) {
-            if let removing = model.removingName {
+            if let quitting = model.quittingForRemoval {
+                ProgressView().controlSize(.small)
+                Text("Quitting \(quitting)…")
+            } else if let removing = model.removingName {
                 ProgressView().controlSize(.small)
                 Text("Moving \(removing) to Trash…")
             } else if model.isDiscovering {
@@ -492,7 +485,7 @@ struct ContentView: View {
         }
         if model.isRunning(row.app) {
             chips.append(AppStatusChip(title: "Running", systemImage: "play",
-                                       explanation: "Quit this app before removing it."))
+                                       explanation: "Uninstall will ask this app to quit when you confirm removal."))
         }
         if row.hasOtherInstallations {
             chips.append(AppStatusChip(title: "Duplicate install", systemImage: "rectangle.2.onrectangle",
@@ -720,7 +713,7 @@ struct ContentView: View {
     // MARK: Footer
 
     private func controls(for row: AppRow) -> some View {
-        let blocked = row.app.isProtected || model.isRunning(row.app) || !model.canReviewRemoval
+        let blocked = row.app.isProtected || !model.canReviewRemoval
         let sharedData = row.hasOtherInstallations
         let selected = checkedFiles(for: row)
         let removeFiles = !selected.isEmpty && !sharedData
@@ -889,6 +882,7 @@ private struct AppIcon: View {
 
 private struct RemovalReview: View {
     let plan: RemovalPlan
+    let willQuitRunningApps: Bool
     let cancel: () -> Void
     let confirm: () -> Void
 
@@ -904,6 +898,10 @@ private struct RemovalReview: View {
             }
             Text("These items will move to the Trash. Space remains in use until you empty it.")
                 .foregroundStyle(.secondary)
+            if willQuitRunningApps {
+                Text("Uninstall will ask this app to quit before moving it.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if !plan.relatedItems.isEmpty {
                 Text("Related files are matched by bundle ID. Copies outside the scanned folders may share them.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -959,6 +957,7 @@ private struct RemovalReview: View {
 
 private struct BatchRemovalReview: View {
     let batch: RemovalBatch
+    let willQuitRunningApps: Bool
     let cancel: () -> Void
     let confirm: () -> Void
 
@@ -969,6 +968,10 @@ private struct BatchRemovalReview: View {
                 .font(.callout).monospacedDigit()
             Text("Review every path below. Space stays in use until the Trash is emptied.")
                 .foregroundStyle(.secondary)
+            if willQuitRunningApps {
+                Text("Uninstall will ask the selected running apps to quit before moving them.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if batch.plans.contains(where: { !$0.relatedItems.isEmpty }) {
                 Text("Related files are matched by bundle ID. Copies outside scanned folders may share them.")
                     .font(.caption).foregroundStyle(.secondary)

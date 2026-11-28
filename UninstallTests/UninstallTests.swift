@@ -193,48 +193,71 @@ final class UninstallTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(result.problems.first).contains("/Logs/"))
     }
 
-    func testPermissionDeniedRetriesTheAppWithAuthorization() throws {
+    @MainActor
+    func testBatchRequestsAuthorizationOnceForAllPermissionDeniedApps() async throws {
         try makeApp(relativePath: "Editor.app")
+        try makeApp(relativePath: "Reader.app")
+        try makeApp(relativePath: "Viewer.app")
         try makeFile(at: library.appendingPathComponent("Caches/\(identifier)"))
-        let app = try XCTUnwrap(scanner.discover().first)
-        let cache = try XCTUnwrap(scanner.measure(app).relatedItems.first)
-        var authorized: [URL] = []
+        let plans = scanner.discover().map { app in
+            RemovalPlan(app: app, relatedItems: app.name == "Editor" ? scanner.measure(app).relatedItems : [])
+        }
+        let allowed = try XCTUnwrap(plans.first { $0.app.name == "Viewer" })
+        let denied = plans.filter { $0.id != allowed.id }
+        let editor = try XCTUnwrap(denied.first { $0.app.name == "Editor" })
+        let cache = try XCTUnwrap(editor.relatedItems.first)
+        var authorized: [[URL]] = []
         var ordinary: [URL] = []
 
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [cache], bundleUsage: scanner.measure(app).bundle), moveWithAuthorization: { appToMove in
-            authorized.append(appToMove.url)
-            return appToMove.url
-        }, moveToTrash: { url in
-            ordinary.append(url)
-            if url == app.url { throw CocoaError(.fileWriteNoPermission) }
-            return url
+        let result = await AppRemoval.runBatch(plans, isInUse: { _ in false }, execute: { plan in
+            AppRemoval.perform(plan, moveToTrash: { url in
+                ordinary.append(url)
+                guard url == allowed.app.url else { throw CocoaError(.fileWriteNoPermission) }
+                return url.appendingPathExtension("trashed")
+            })
+        }, authorize: { pending in
+            AppRemoval.performAuthorized(pending, moveWithAuthorization: { approved in
+                authorized.append(approved.map(\.app.url))
+                return (approved.map { $0.app.url.appendingPathExtension("trashed") }, nil)
+            }, moveToTrash: { url in
+                ordinary.append(url)
+                return url.appendingPathExtension("trashed")
+            })
         })
 
-        XCTAssertEqual(authorized, [app.url])
-        XCTAssertEqual(ordinary, [app.url, cache.url])
-        XCTAssertEqual(result.moved, [app.url, cache.url])
+        XCTAssertEqual(authorized, [denied.map(\.app.url)])
+        XCTAssertEqual(ordinary, plans.map(\.app.url) + [cache.url])
+        XCTAssertEqual(result.attempted.flatMap { $0.1.moved }.count, 4)
         XCTAssertTrue(result.problems.isEmpty)
         XCTAssertFalse(result.wasCancelled)
     }
 
-    func testCancellingAuthorizationStopsBeforeMovingRelatedFiles() throws {
+    @MainActor
+    func testCancellingAuthorizationStopsBeforeMovingRelatedFiles() async throws {
         try makeApp(relativePath: "Editor.app")
         try makeFile(at: library.appendingPathComponent("Caches/\(identifier)"))
         let app = try XCTUnwrap(scanner.discover().first)
         let cache = try XCTUnwrap(scanner.measure(app).relatedItems.first)
+        let plan = RemovalPlan(app: app, relatedItems: [cache])
         var attempted: [URL] = []
-
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [cache], bundleUsage: scanner.measure(app).bundle), moveWithAuthorization: { appToMove in
-            XCTAssertEqual(appToMove.url, app.url)
-            throw CocoaError(.userCancelled)
-        }, moveToTrash: { url in
-            attempted.append(url)
-            throw POSIXError(.EACCES)
+        let result = await AppRemoval.runBatch([plan], isInUse: { _ in false }, execute: { plan in
+            AppRemoval.perform(plan, moveToTrash: { url in
+                attempted.append(url)
+                throw POSIXError(.EACCES)
+            })
+        }, authorize: { pending in
+            AppRemoval.performAuthorized(pending, moveWithAuthorization: { approved in
+                XCTAssertEqual(approved.map(\.app.url), [app.url])
+                throw CocoaError(.userCancelled)
+            }, moveToTrash: { _ in
+                XCTFail("Cancellation must leave the related files in place")
+                return nil
+            })
         })
 
         XCTAssertEqual(attempted, [app.url])
         XCTAssertTrue(result.wasCancelled)
-        XCTAssertTrue(result.moved.isEmpty)
+        XCTAssertTrue(result.attempted.isEmpty)
         XCTAssertTrue(result.problems.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: app.url.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: cache.url.path))
@@ -243,14 +266,11 @@ final class UninstallTests: XCTestCase {
     func testOtherTrashErrorsDoNotRequestAuthorization() throws {
         try makeApp(relativePath: "Editor.app")
         let app = try XCTUnwrap(scanner.discover().first)
-
-        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: [], bundleUsage: scanner.measure(app).bundle), moveWithAuthorization: { _ in
-            XCTFail("An invalid filename must not trigger administrator authentication")
-            return URL(fileURLWithPath: "/")
-        }, moveToTrash: { _ in
+        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: []), moveToTrash: { _ in
             throw CocoaError(.fileWriteInvalidFileName)
         })
 
+        XCTAssertFalse(result.requiresAuthorization)
         XCTAssertTrue(result.moved.isEmpty)
         XCTAssertEqual(result.problems.count, 1)
         XCTAssertFalse(result.wasCancelled)
@@ -273,22 +293,24 @@ final class UninstallTests: XCTestCase {
                        [app.url.path + ".trashed", cache.url.path + ".trashed"])
     }
 
-    func testRemovalKeepsTrashDestinationsWhenAuthorizationIsCancelled() throws {
+    func testAuthorizedBatchReportsMovesCompletedBeforeFailure() throws {
         try makeApp(relativePath: "Editor.app")
-        let app = try XCTUnwrap(scanner.discover().first)
-        let plan = RemovalPlan(app: app, relatedItems: [], bundleUsage: scanner.measure(app).bundle)
+        try makeApp(relativePath: "Reader.app")
+        try makeFile(at: library.appendingPathComponent("Caches/\(identifier)"))
+        let plans = scanner.discover().map { RemovalPlan(app: $0, relatedItems: scanner.measure($0).relatedItems) }
+        let first = try XCTUnwrap(plans.first)
+        let destination = first.app.url.appendingPathExtension("trashed")
 
-        let result = AppRemoval.perform(plan, moveWithAuthorization: { _ in
-            throw CocoaError(.userCancelled)
-        }, moveToTrash: { url in
-            if url == app.url { throw CocoaError(.fileWriteNoPermission) }
-            return url.appendingPathExtension("trashed")
+        let result = AppRemoval.performAuthorized(plans, moveWithAuthorization: { _ in
+            ([destination], "Second bundle changed after the scan.")
+        }, moveToTrash: { _ in
+            XCTFail("Failed authorization must stop before moving any related files")
+            return nil
         })
 
-        XCTAssertTrue(result.wasCancelled)
-        XCTAssertTrue(result.moved.isEmpty)
-        XCTAssertTrue(result.trashed.isEmpty)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: app.url.path))
+        XCTAssertEqual(result.problems, ["Second bundle changed after the scan."])
+        XCTAssertEqual(result.attempted.flatMap { $0.1.moved }, [first.app.url])
+        XCTAssertEqual(result.attempted.flatMap { $0.1.trashed }.first?.trash, destination)
     }
 
     func testReceiptSummaryCountsTheAppItself() throws {
@@ -309,12 +331,11 @@ final class UninstallTests: XCTestCase {
     }
 
     func testAdministratorMoveOutcomeParsesSentinelDespiteDiagnostics() {
-        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 0,
-                                                  output: "warning\nUNINSTALL_MOVE_OK\n"),
-                       .moved(nil))
-        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 1,
-                                                  output: "boom\nUNINSTALL_MOVE_OK"),
-                       .failed("boom\nUNINSTALL_MOVE_OK"))
+        let output = #"UNINSTALL_MOVES {"destinations":["/Trash/Editor.app"],"problem":"Reader changed."}"#
+        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 0, output: "warning\n" + output),
+                       .finished([URL(fileURLWithPath: "/Trash/Editor.app")], problem: "Reader changed."))
+        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 1, output: "boom\n" + output),
+                       .failed("boom\n" + output))
         XCTAssertEqual(AdministratorTrash.outcome(processStatus: 0,
                                                   output: "notice\nUNINSTALL_MOVE_CANCELLED"),
                        .cancelled)
@@ -329,10 +350,10 @@ final class UninstallTests: XCTestCase {
 
     func testAdministratorMoveReportsDestinationWithLineBreaks() throws {
         let path = "/Trash/Editor\nSecond\tLine.app"
-        let encoded = String(decoding: try JSONEncoder().encode(path), as: UTF8.self)
+        let encoded = String(decoding: try JSONEncoder().encode(["destinations": [path]]), as: UTF8.self)
         XCTAssertEqual(
-            AdministratorTrash.outcome(processStatus: 0, output: "warning\nUNINSTALL_MOVE_OK \(encoded)\n"),
-            .moved(URL(fileURLWithPath: path))
+            AdministratorTrash.outcome(processStatus: 0, output: "warning\nUNINSTALL_MOVES \(encoded)\n"),
+            .finished([URL(fileURLWithPath: path)], problem: nil)
         )
     }
 
@@ -734,6 +755,39 @@ final class UninstallTests: XCTestCase {
         XCTAssertFalse(staleCache.canRemove)
         XCTAssertFalse(withoutData.isComplete)
         XCTAssertEqual(withoutData.bundle.bytes, footprint.bundle.bytes)
+    }
+
+    @MainActor
+    func testBatchQuitsSelectedAppsBeforeMovingAnyFiles() async throws {
+        try makeApp(relativePath: "Editor.app")
+        try makeApp(relativePath: "Reader.app")
+        let plans = scanner.discover().map { RemovalPlan(app: $0, relatedItems: []) }
+        var running = Set(plans.map(\.app.id))
+        let result = await AppRemoval.runBatch(plans, isInUse: { running.contains($0.app.id) }, prepare: { plan in
+            running.remove(plan.app.id)
+            return nil
+        }, execute: { plan in
+            XCTAssertTrue(running.isEmpty)
+            return RemovalResult(moved: [plan.app.url], problems: [])
+        })
+        XCTAssertEqual(result.attempted.map { $0.0.id }, plans.map(\.id))
+        XCTAssertTrue(result.problems.isEmpty)
+    }
+
+    @MainActor
+    func testBatchLeavesEveryFileInPlaceWhenAnAppWillNotQuit() async throws {
+        try makeApp(relativePath: "Editor.app")
+        try makeApp(relativePath: "Reader.app")
+        let plans = scanner.discover().map { RemovalPlan(app: $0, relatedItems: []) }
+        let problem = "App is still running"
+        let result = await AppRemoval.runBatch(plans, isInUse: { _ in false }, prepare: { plan in
+            plan.id == plans.last?.id ? problem : nil
+        }, execute: { _ in
+            XCTFail("Moves must wait until every selected app is ready")
+            return RemovalResult(moved: [], problems: [])
+        })
+        XCTAssertEqual(result.problems, [problem])
+        XCTAssertTrue(result.attempted.isEmpty)
     }
 
     @MainActor

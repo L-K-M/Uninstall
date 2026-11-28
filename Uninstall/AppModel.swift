@@ -271,6 +271,7 @@ final class AppModel {
         didSet { SortColumn.save(sortOrder) }
     }
     private(set) var removingName: String?
+    private(set) var quittingForRemoval: String?
     private(set) var runningPaths: Set<String> = []
     private(set) var status: String?
     private(set) var restoring = false
@@ -311,7 +312,7 @@ final class AppModel {
 
     func setChecked(_ checked: Bool, for row: AppRow) {
         if checked {
-            guard !row.app.isProtected, !isRunning(row.app) else { return }
+            guard !row.app.isProtected else { return }
             checkedApps.insert(row.id)
         } else {
             checkedApps.remove(row.id)
@@ -501,7 +502,7 @@ final class AppModel {
         guard blocked.isEmpty else {
             notice = RemovalNotice(title: "Some selected apps can’t be moved",
                                    message: blocked.joined(separator: "\n")
-                                       + "\n\nQuit running apps or deselect apps that can’t be moved.")
+                                       + "\n\nDeselect these apps to continue.")
             return
         }
         if plans.count == 1 {
@@ -521,7 +522,7 @@ final class AppModel {
 
     private func makePlan(for row: AppRow, relatedIDs: Set<String>) -> RemovalPlan? {
         guard let current = rows.first(where: { $0.id == row.id && $0.app.identity == row.app.identity }),
-              !current.app.isProtected, !isRunning(current.app)
+              !current.app.isProtected
         else { return nil }
 
         let related = current.hasOtherInstallations || !hasCompleteDiscovery ? [] : (current.footprint?.relatedItems ?? []).filter {
@@ -544,9 +545,9 @@ final class AppModel {
 
     private func isInUse(_ plan: RemovalPlan) -> Bool {
         NSWorkspace.shared.runningApplications.contains { active in
+            guard !active.isTerminated else { return false }
             let app = plan.app
-            if let path = active.bundleURL?.resolvingSymlinksInPath().path,
-               path == app.id || path.hasPrefix(app.id + "/") { return true }
+            if belongsToApp(active, app: app) { return true }
             guard let identifier = app.bundleIdentifier else { return false }
             return active.bundleIdentifier?.caseInsensitiveCompare(identifier) == .orderedSame
                 && (active.bundleURL == nil || !plan.relatedItems.isEmpty)
@@ -560,19 +561,13 @@ final class AppModel {
                                    message: "Scan all app locations again before removing related files.")
             return
         }
-        if let active = plans.first(where: isInUse) {
-            refreshRunningApps()
-            notice = RemovalNotice(title: "Quit \(active.app.name) first",
-                                   message: "The app or another copy is running.")
-            return
-        }
-
         let icons = Dictionary(uniqueKeysWithValues: plans.map { ($0.app.id, IconCache.icon(for: $0.app.url)) })
         removingName = plans.count == 1 ? first.app.name : "\(plans.count) apps"
         status = nil
 
         Task {
-            let batchResult = await AppRemoval.runBatch(plans, isInUse: isInUse, execute: executeRemoval)
+            let batchResult = await AppRemoval.runBatch(plans, isInUse: isInUse,
+                                                        prepare: quitForRemoval, execute: executeRemoval)
             let results = batchResult.attempted
             let records = results.flatMap { $0.1.trashed.compactMap(\.recovery) }
             if !records.isEmpty {
@@ -586,9 +581,9 @@ final class AppModel {
             removingName = nil
             if let (firstMoved, firstResult) = moved.first, let icon = icons[firstMoved.app.id] {
                 if stopped { problems.append("Removal was canceled after some items moved.") }
-                if results.count < plans.count {
-                    let count = plans.count - results.count
-                    problems.append(count == 1 ? "One selected app was left unchanged." : "\(count) selected apps were left unchanged.")
+                let remaining = plans.count - moved.count
+                if remaining > 0 {
+                    problems.append(remaining == 1 ? "One selected app was left in place." : "\(remaining) selected apps were left in place.")
                 }
                 let appName = moved.count == 1 ? firstMoved.app.name : "\(moved.count) apps"
                 let relatedCount = moved.reduce(0) { $0 + $1.1.moved.count - 1 }
@@ -688,27 +683,42 @@ final class AppModel {
     func quit(_ app: InstalledApp) {
         guard removingName == nil, !app.isProtected else { return }
         Task {
-            if !(await quitExactCopy(app)) {
+            if !(await requestQuit(app)) {
                 notice = RemovalNotice(title: "Couldn’t quit \(app.name)",
                                        message: "\(app.name) is still running. Quit it manually, then try again.")
             }
         }
     }
 
-    func quitExactCopy(_ app: InstalledApp) async -> Bool {
-        guard removingName == nil, !app.isProtected else { return false }
-        let matches = NSWorkspace.shared.runningApplications.filter {
-            $0.bundleURL?.resolvingSymlinksInPath().path == app.id
-        }
-        matches.forEach { $0.terminate() }
-        for _ in 0..<16 {
-            refreshRunningApps()
-            if !isRunning(app) { return true }
+    private func quitForRemoval(_ plan: RemovalPlan) async -> String? {
+        guard !runningCopies(of: plan.app).isEmpty else { return nil }
+        quittingForRemoval = plan.app.name
+        defer { quittingForRemoval = nil }
+        if await requestQuit(plan.app) { return nil }
+        return "Couldn’t quit \(plan.app.name). Respond to any save prompts in the app, then try again."
+    }
+
+    private func belongsToApp(_ running: NSRunningApplication, app: InstalledApp) -> Bool {
+        guard let path = running.bundleURL?.resolvingSymlinksInPath().path else { return false }
+        return path == app.id || path.hasPrefix(app.id + "/")
+    }
+
+    private func runningCopies(of app: InstalledApp) -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && belongsToApp($0, app: app) }
+    }
+
+    private func requestQuit(_ app: InstalledApp) async -> Bool {
+        guard !app.isProtected else { return false }
+        let deadline = ContinuousClock.now + .seconds(15)
+        let running = runningCopies(of: app)
+        running.forEach { $0.terminate() }
+        defer { refreshRunningApps() }
+        while !runningCopies(of: app).isEmpty {
+            guard ContinuousClock.now < deadline else { return false }
             do { try await Task.sleep(for: .milliseconds(250)) }
             catch { return false }
         }
-        refreshRunningApps()
-        return !isRunning(app)
+        return true
     }
 
     func reveal(_ url: URL) {
