@@ -9,6 +9,20 @@ enum AppResearch {
         let sourceURL: URL
     }
 
+    static func webSearchURL(for app: InstalledApp) -> URL? {
+        let query = [app.name, app.bundleIdentifier, "macOS app"]
+            .compactMap { $0 }
+            .joined(separator: " ")
+        var url = URLComponents()
+        url.scheme = "https"
+        url.host = "duckduckgo.com"
+        url.path = "/"
+        url.queryItems = [URLQueryItem(name: "q", value: query)]
+        // Web search forms interpret an unescaped plus as a space.
+        url.percentEncodedQuery = url.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return url.url
+    }
+
     static func lookup(
         _ app: InstalledApp,
         load: @Sendable (URL) async throws -> Data? = fetch
