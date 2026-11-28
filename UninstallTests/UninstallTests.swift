@@ -7,7 +7,7 @@ final class UninstallTests: XCTestCase {
     private var apps: URL { root.appendingPathComponent("Applications", isDirectory: true) }
     private var library: URL { root.appendingPathComponent("Library", isDirectory: true) }
     private var scanner: AppScanner { AppScanner(applicationDirectories: [apps], libraryDirectory: library) }
-    private let identifier = "dev.example.Editor"
+    private let identifier = "ch.lkmc.Uninstall.fixture"
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
@@ -18,6 +18,15 @@ final class UninstallTests: XCTestCase {
 
     override func tearDownWithError() throws {
         try FileManager.default.removeItem(at: root)
+    }
+
+    @MainActor
+    func testAppModelDoesNotScanHostWhenRunningTests() {
+        let model = AppModel()
+        model.start()
+
+        XCTAssertFalse(model.isScanning)
+        XCTAssertTrue(model.rows.isEmpty)
     }
 
     func testDiscoversAppsInFoldersWithoutFollowingSymlinksOrEmbeddedApps() throws {
@@ -215,6 +224,37 @@ final class UninstallTests: XCTestCase {
         XCTAssertTrue(result.moved.isEmpty)
         XCTAssertEqual(result.problems.count, 1)
         XCTAssertFalse(result.wasCancelled)
+    }
+
+    func testAdministratorMoveOutcomeParsesSentinelDespiteDiagnostics() {
+        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 0,
+                                                  output: "warning\nUNINSTALL_MOVE_OK\n"),
+                       .moved)
+        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 1,
+                                                  output: "boom\nUNINSTALL_MOVE_OK"),
+                       .failed("boom\nUNINSTALL_MOVE_OK"))
+        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 0,
+                                                  output: "notice\nUNINSTALL_MOVE_CANCELLED"),
+                       .cancelled)
+        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 1,
+                                                  output: "notice\nUNINSTALL_MOVE_CANCELLED"),
+                       .cancelled)
+        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 1, output: "boom"),
+                       .failed("boom"))
+        XCTAssertEqual(AdministratorTrash.outcome(processStatus: 0, output: ""),
+                       .failed("macOS could not complete the authorized move to Trash."))
+    }
+
+    func testAlternateTrashNameStaysWithinNameLimit() {
+        let shortStem = String(repeating: "A", count: 200)
+        let shortName = AdministratorTrash.alternateName(for: shortStem)
+        XCTAssertLessThanOrEqual(shortName.utf8.count, 255)
+        XCTAssertTrue(shortName.hasPrefix(shortStem + " ("))
+
+        let longStem = String(repeating: "B", count: 250)
+        let longName = AdministratorTrash.alternateName(for: longStem)
+        XCTAssertLessThanOrEqual(longName.utf8.count, 255)
+        XCTAssertTrue(longName.hasPrefix("App ("))
     }
 
     @discardableResult
