@@ -598,20 +598,110 @@ final class UninstallTests: XCTestCase {
         XCTAssertFalse(footprint.isComplete)
     }
 
-    func testAppWebSearchEncodesTheNameAndOptionalBundleID() throws {
+    func testAIAppResearchRequiresWebSearchAndUsesOnlyCitedLinks() async throws {
         try makeApp(relativePath: "Editor.app")
-        let fixture = try XCTUnwrap(scanner.discover().first)
-        for bundleID in [fixture.bundleIdentifier, nil] {
-            let app = InstalledApp(id: fixture.id, url: fixture.url, name: "C++ & Notes",
-                                   bundleIdentifier: bundleID, identity: fixture.identity,
-                                   lastOpened: nil, isProtected: false, vendorUninstaller: nil)
-            let url = try XCTUnwrap(AppResearch.webSearchURL(for: app))
-            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            let query = ["C++ & Notes", bundleID, "macOS app"].compactMap { $0 }.joined(separator: " ")
-            XCTAssertEqual(components?.scheme, "https")
-            XCTAssertEqual(components?.host, "duckduckgo.com")
-            XCTAssertEqual(components?.queryItems, [URLQueryItem(name: "q", value: query)])
-            XCTAssertTrue(url.absoluteString.contains("C%2B%2B"))
+        let app = try XCTUnwrap(scanner.discover().first)
+        let data = Data("""
+        {"status":"completed","output":[
+            {"type":"web_search_call","status":"completed"},
+            {"type":"message","content":[{
+                "type":"output_text",
+                "text":"Editor edits **documents**. \u{E200}cite\u{E202}source\u{E201}",
+                "annotations":[
+                    {"type":"url_citation","url":"https://editor.example/features"},
+                    {"type":"url_citation","url":"https://editor.example/features"},
+                    {"type":"url_citation","url":"file:///private/example"},
+                    {"type":"file_citation","url":"https://unrelated.example"}
+                ]
+            }]}
+        ]}
+        """.utf8)
+        let summary = try await AIAppResearch.summarize(app, provider: .openAI, apiKey: "fixture-key") { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.absoluteString, "https://api.openai.com/v1/responses")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-key")
+            XCTAssertEqual(request.httpMethod, "POST")
+            let body = try XCTUnwrap(request.httpBody)
+            let bodyObject = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            XCTAssertEqual(bodyObject["store"] as? Bool, false)
+            XCTAssertEqual(bodyObject["tool_choice"] as? String, "required")
+            XCTAssertEqual((bodyObject["tools"] as? [[String: String]])?.map { $0["type"] }, ["web_search"])
+            let input = try XCTUnwrap(bodyObject["input"] as? String)
+            let metadata = try JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: String]
+            XCTAssertEqual(metadata, ["name": app.name, "bundleIdentifier": app.bundleIdentifier ?? ""])
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (data, response)
+        }
+
+        let source = try XCTUnwrap(URL(string: "https://editor.example/features"))
+        XCTAssertEqual(summary.explanation, "Editor edits documents.")
+        XCTAssertEqual(summary.sources, [source])
+        XCTAssertEqual(summary.linkedExplanation.runs.compactMap(\.link), [source])
+    }
+
+    func testVeniceAppResearchEnablesSearchAndUsesVeniceCitations() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let data = Data("""
+        {"choices":[{"finish_reason":"stop","message":{"content":"Editor edits documents."}}],
+         "venice_parameters":{"web_search_citations":[{"url":"https://editor.example/guide"}]}}
+        """.utf8)
+        let summary = try await AIAppResearch.summarize(app, provider: .venice, apiKey: "fixture-venice-key") { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.absoluteString, "https://api.venice.ai/api/v1/chat/completions")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-venice-key")
+            let body = try XCTUnwrap(request.httpBody)
+            let bodyObject = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let parameters = bodyObject["venice_parameters"] as? [String: Any]
+            XCTAssertEqual(parameters?["enable_web_search"] as? String, "on")
+            XCTAssertEqual(parameters?["enable_web_citations"] as? Bool, true)
+            let messages = try XCTUnwrap(bodyObject["messages"] as? [[String: String]])
+            XCTAssertEqual(messages.map { $0["role"] }, ["system", "user"])
+            let input = try XCTUnwrap(messages.last?["content"])
+            let metadata = try JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: String]
+            XCTAssertEqual(metadata, ["name": app.name, "bundleIdentifier": app.bundleIdentifier ?? ""])
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (data, response)
+        }
+
+        let source = try XCTUnwrap(URL(string: "https://editor.example/guide"))
+        XCTAssertEqual(summary.explanation, "Editor edits documents.")
+        XCTAssertEqual(summary.linkedExplanation.runs.compactMap(\.link), [source])
+    }
+
+    func testAIAppResearchDoesNotSendRequestsWithoutAKey() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        do {
+            _ = try await AIAppResearch.summarize(app, provider: .openAI, apiKey: nil) { _ in
+                XCTFail("Requests must wait until an API key is configured")
+                throw URLError(.userAuthenticationRequired)
+            }
+            XCTFail("An API key should be required")
+        } catch AIAppResearch.Failure.missingKey {
+            // The transport remains unused.
+        }
+    }
+
+    func testAIAppResearchRejectsAnUncitedSummary() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let data = Data("""
+        {"status":"completed","output":[
+            {"type":"web_search_call","status":"completed"},
+            {"type":"message","content":[{"type":"output_text","text":"Editor edits files.","annotations":[]}]}
+        ]}
+        """.utf8)
+        do {
+            _ = try await AIAppResearch.summarize(app, provider: .openAI, apiKey: "fixture-key") { request in
+                let url = try XCTUnwrap(request.url)
+                let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200,
+                                                              httpVersion: nil, headerFields: nil))
+                return (data, response)
+            }
+            XCTFail("The UI needs at least one clickable source")
+        } catch AIAppResearch.Failure.noSources {
+            // A response's text alone is insufficient.
         }
     }
 

@@ -897,13 +897,29 @@ private struct AppResearchPanel: View {
         case failed
     }
 
+    private enum AIPhase {
+        case ready
+        case loading
+        case found(AIAppResearch.Summary, AIResearchProvider)
+        case needsKey(String)
+        case failed(String)
+        case cancelled
+    }
+
+    private struct AIRequest: Equatable {
+        let id = UUID()
+        let provider: AIResearchProvider
+    }
+
+    @AppStorage(AIResearchProvider.preferenceKey) private var aiProvider: AIResearchProvider = .openAI
     @State private var phase: Phase = .ready
     @State private var request: UUID?
-    @State private var showingWebResults = false
+    @State private var aiPhase: AIPhase = .ready
+    @State private var aiRequest: AIRequest?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if case .ready = phase, !showingWebResults {
+            if case .ready = phase, case .ready = aiPhase {
                 Text("Online research uses this app’s name and bundle ID when available.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -948,27 +964,69 @@ private struct AppResearchPanel: View {
                     .foregroundStyle(.secondary)
                 Button("Try Again", action: startLookup)
             }
-            if let url = AppResearch.webSearchURL(for: app) {
-                if showingWebResults {
-                    InlineWebSearch(url: url) { showingWebResults = false }
-                } else {
-                    Button {
-                        showingWebResults = true
-                    } label: {
-                        Label("Search the Web", systemImage: "globe")
-                    }
-                    .help("Search DuckDuckGo for this app")
-                }
-            }
+            aiResult
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: request) {
             guard let request else { return }
             await lookUp(request)
         }
+        .task(id: aiRequest) {
+            guard let aiRequest else { return }
+            await summarize(aiRequest)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .uninstallAIKeySaved)) { notification in
+            if notification.object as? String == aiProvider.rawValue, case .needsKey = aiPhase {
+                startAI()
+            }
+        }
+        .onChange(of: aiProvider) {
+            if case .ready = aiPhase { return }
+            aiRequest = nil
+            if case .needsKey = aiPhase {
+                startAI()
+            } else {
+                aiPhase = .cancelled
+            }
+        }
         .onDisappear {
             request = nil
             phase = .ready
+            aiRequest = nil
+            aiPhase = .ready
+        }
+    }
+
+    @ViewBuilder
+    private var aiResult: some View {
+        switch aiPhase {
+        case .ready, .cancelled:
+            Button(action: startAI) {
+                Label("Summarize with AI", systemImage: "sparkles")
+            }
+            .help("Search the web with \(aiProvider.name) using this app’s name and bundle ID")
+        case .loading:
+            HStack {
+                ProgressView("Searching and summarizing…").controlSize(.small)
+                Spacer()
+                Button("Cancel") {
+                    aiRequest = nil
+                    aiPhase = .cancelled
+                }
+                .accessibilityLabel("Cancel AI Summary")
+            }
+        case .found(let summary, let provider):
+            Text("AI Summary · \(provider.name)").font(.subheadline.weight(.semibold))
+            Text(summary.linkedExplanation)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        case .needsKey(let message):
+            Text(verbatim: message).foregroundStyle(.secondary)
+            SettingsLink { Text("Open Settings") }
+        case .failed(let message):
+            Text(verbatim: message).foregroundStyle(.secondary)
+            Button("Try Again", action: startAI)
+                .accessibilityLabel("Retry AI Summary")
         }
     }
 
@@ -982,9 +1040,41 @@ private struct AppResearchPanel: View {
             let profile = try await AppResearch.lookup(app)
             guard !Task.isCancelled, request == requestID else { return }
             phase = profile.map(Phase.found) ?? .noMatch
+            if profile == nil, case .ready = aiPhase { startAI() }
         } catch {
             guard !Task.isCancelled, request == requestID else { return }
             phase = .failed
+        }
+    }
+
+    private func startAI() {
+        aiPhase = .loading
+        aiRequest = AIRequest(provider: aiProvider)
+    }
+
+    private func summarize(_ request: AIRequest) async {
+        guard !Task.isCancelled, aiRequest == request else { return }
+        let apiKey: String?
+        do {
+            apiKey = try AIResearchKeychain.load(for: request.provider)
+        } catch {
+            guard !Task.isCancelled, aiRequest == request else { return }
+            aiPhase = .failed(error.localizedDescription)
+            return
+        }
+
+        do {
+            let summary = try await AIAppResearch.summarize(app, provider: request.provider, apiKey: apiKey)
+            guard !Task.isCancelled, aiRequest == request else { return }
+            aiPhase = .found(summary, request.provider)
+        } catch {
+            guard !Task.isCancelled, aiRequest == request else { return }
+            let failure = error as? AIAppResearch.Failure ?? .unavailable
+            let message = failure.message(for: request.provider)
+            switch failure {
+            case .missingKey, .rejectedKey: aiPhase = .needsKey(message)
+            default: aiPhase = .failed(message)
+            }
         }
     }
 }

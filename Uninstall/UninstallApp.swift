@@ -57,5 +57,8 @@ struct UninstallApp: App {
                 .keyboardShortcut("r", modifiers: [.command, .option])
             }
         }
+        Settings {
+            AIResearchSettings()
+        }
     }
 }
