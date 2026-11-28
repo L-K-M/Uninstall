@@ -2,6 +2,34 @@ import AppKit
 import Foundation
 import Observation
 
+func lastOpenedLabel(_ date: Date, now: Date = Date()) -> String {
+    let seconds = now.timeIntervalSince(date)
+    switch seconds {
+    case ..<0: return date.formatted(date: .abbreviated, time: .omitted)
+    case ..<60: return "Just now"
+    case ..<3_600: return countLabel(Int(seconds / 60), "min")
+    case ..<86_400: return countLabel(Int(seconds / 3_600), "hr")
+    case ..<604_800: return countLabel(Int(seconds / 86_400), "day")
+    default: return date.formatted(date: .abbreviated, time: .omitted)
+    }
+}
+
+private func countLabel(_ count: Int, _ unit: String) -> String {
+    "\(count) \(unit)\(count == 1 ? "" : "s") ago"
+}
+
+/// Whether an app matches a search term. Matches the display name, the bundle
+/// identifier and the install path, so "utili" finds everything under
+/// /Applications/Utilities.
+func appMatchesSearchTerm(_ app: InstalledApp, _ term: String, homePath: String = FileManager.default.homeDirectoryForCurrentUser.path) -> Bool {
+    let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return true }
+    return app.name.localizedStandardContains(trimmed)
+        || app.bundleIdentifier?.localizedStandardContains(trimmed) == true
+        || app.url.path.localizedStandardContains(trimmed)
+        || displayedPath(app.url, homePath: homePath).localizedStandardContains(trimmed)
+}
+
 /// Caches the bundle icons the table renders.
 ///
 /// `NSWorkspace.icon(forFile:)` is synchronous and is called once per cell render, so
@@ -144,6 +172,26 @@ struct RelatedSelection {
     }
 }
 
+enum AppFilter: String, CaseIterable, Sendable, Identifiable {
+    case all
+    case removable
+    case relatedFiles
+    case running
+    case protectedApps
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: "All Apps"
+        case .removable: "Removable"
+        case .relatedFiles: "Has Related Files"
+        case .running: "Running"
+        case .protectedApps: "Protected"
+        }
+    }
+}
+
 struct RemovalNotice: Identifiable {
     let id = UUID()
     let title: String
@@ -174,6 +222,21 @@ final class AppModel {
     @ObservationIgnored private var observedLaunches = UserDefaults.standard.object(forKey: "observedLaunches") as? [String: Double] ?? [:]
 
     var selectedRow: AppRow? { rows.first { $0.id == selection } }
+
+    static func row(_ row: AppRow, matches filter: AppFilter, isRunning: Bool) -> Bool {
+        switch filter {
+        case .all:
+            return true
+        case .removable:
+            return !row.app.isProtected
+        case .relatedFiles:
+            return !row.app.isProtected && row.footprint?.relatedItems.isEmpty == false
+        case .running:
+            return isRunning
+        case .protectedApps:
+            return row.app.isProtected
+        }
+    }
 
     var orderedRows: [AppRow] {
         let ranks = frozenRowRanks

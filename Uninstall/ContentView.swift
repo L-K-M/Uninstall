@@ -10,9 +10,8 @@ private func diskSize(_ usage: DiskUsage) -> String {
     return usage.bytes > 0 ? "≥ " + diskSize(usage.bytes) : "Unavailable"
 }
 
-private func displayedPath(_ url: URL) -> String {
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
-    return url.path.hasPrefix(home + "/") ? "~" + url.path.dropFirst(home.count) : url.path
+func displayedPath(_ url: URL, homePath: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String {
+    url.path.hasPrefix(homePath + "/") ? "~" + url.path.dropFirst(homePath.count) : url.path
 }
 
 struct ContentView: View {
@@ -25,12 +24,13 @@ struct ContentView: View {
     @State private var uncheckedByApp: [String: Set<String>] = [:]
     @State private var partialApprovalsByApp: [String: Set<String>] = [:]
 
+    @FocusState private var searchFocused: Bool
+    @State private var filter: AppFilter = .all
+
     private var visibleRows: [AppRow] {
-        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return model.orderedRows.filter {
-            term.isEmpty || $0.name.localizedStandardContains(term)
-                || $0.app.bundleIdentifier?.localizedStandardContains(term) == true
-                || $0.app.url.path.localizedStandardContains(term)
+        model.orderedRows.filter {
+            appMatchesSearchTerm($0.app, search)
+                && AppModel.row($0, matches: filter, isRunning: model.isRunning($0.app))
         }
     }
 
@@ -43,6 +43,8 @@ struct ContentView: View {
 
         HSplitView {
             VStack(spacing: 0) {
+                searchField
+                Divider()
                 appList
                 Divider()
                 statusBar
@@ -74,21 +76,23 @@ struct ContentView: View {
 
             ToolbarItem(placement: .automatic) {
                 Menu {
-                    Button("Largest First") { model.sortOrder = [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)] }
-                    Button("Smallest First") { model.sortOrder = [KeyPathComparator(\AppRow.totalSortValue)] }
-                    Button("Recently Opened") { model.sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue, order: .reverse)] }
-                    Button("Least Recently Opened") { model.sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue)] }
-                    Button("Name") { model.sortOrder = [KeyPathComparator(\AppRow.name)] }
+                    sortItem("Largest First", order: [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)])
+                    sortItem("Smallest First", order: [KeyPathComparator(\AppRow.totalSortValue)])
+                    sortItem("Recently Opened", order: [KeyPathComparator(\AppRow.lastOpenedSortValue, order: .reverse)])
+                    sortItem("Least Recently Opened", order: [KeyPathComparator(\AppRow.lastOpenedSortValue)])
+                    sortItem("Name", order: [KeyPathComparator(\AppRow.name)])
                 } label: {
                     Label("Sort Apps", systemImage: "arrow.up.arrow.down")
                 }
             }
 
             ToolbarItem(placement: .automatic) {
-                TextField("Search apps", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 180)
-                    .accessibilityLabel("Search apps")
+                Picker(selection: $filter) {
+                    ForEach(AppFilter.allCases) { Text($0.title).tag($0) }
+                } label: {
+                    Label("Filter Apps", systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .pickerStyle(.menu)
             }
         }
         .task { model.start() }
@@ -106,12 +110,66 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshRunningApps()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .uninstallFocusSearch)) { _ in
+            searchFocused = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .uninstallScanAgain)) { _ in
+            scan(includingContainers: false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .uninstallScanIncludingContainers)) { _ in
+            scan(includingContainers: true)
+        }
+        .onExitCommand {
+            // Escape clears an active search before it does anything else.
+            if !search.isEmpty {
+                search = ""
+            } else {
+                searchFocused = false
+            }
+        }
         .sheet(item: $model.pendingPlan) { plan in
             RemovalReview(plan: plan, cancel: { model.pendingPlan = nil },
                           confirm: { model.confirmRemoval(plan) })
         }
         .alert(item: $model.notice) { notice in
             Alert(title: Text(notice.title), message: Text(notice.message), dismissButton: .default(Text("OK")))
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField("Search apps", text: $search)
+                .focused($searchFocused)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Search apps")
+                .accessibilityValue(search.isEmpty ? "Empty" : search)
+            if !search.isEmpty {
+                Button {
+                    search = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+    }
+
+    private func sortItem(_ title: String, order: [KeyPathComparator<AppRow>]) -> some View {
+        Button {
+            model.sortOrder = order
+        } label: {
+            if model.sortOrder == order {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
         }
     }
 
@@ -124,6 +182,11 @@ struct ContentView: View {
                 HStack(spacing: 8) {
                     AppIcon(url: row.app.url, size: 24)
                     Text(row.name).lineLimit(1)
+                    if model.isRunning(row.app) {
+                        Image(systemName: "circle.fill").imageScale(.small)
+                            .foregroundStyle(.green)
+                            .accessibilityLabel("\(row.name) is running")
+                    }
                 }
                 .padding(.vertical, 2)
             }
@@ -144,7 +207,8 @@ struct ContentView: View {
 
             TableColumn("Last Opened", value: \.lastOpenedSortValue) { row in
                 if let date = row.lastOpened {
-                    Text(date, format: .dateTime.year().month(.abbreviated).day())
+                    Text(lastOpenedLabel(date))
+                        .help(date.formatted(date: .complete, time: .shortened))
                         .foregroundStyle(.secondary)
                 } else {
                     Text("Unknown").foregroundStyle(.tertiary)
@@ -156,7 +220,7 @@ struct ContentView: View {
             if rows.isEmpty {
                 if model.isScanning && model.rows.isEmpty {
                     ProgressView("Finding installed apps…")
-                } else if !search.isEmpty {
+                } else if !search.isEmpty || filter != .all {
                     ContentUnavailableView.search(text: search)
                 } else if !model.incompleteLocations.isEmpty {
                     ContentUnavailableView("Scan Incomplete", systemImage: "exclamationmark.triangle",
