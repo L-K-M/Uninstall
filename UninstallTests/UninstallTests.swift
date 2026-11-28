@@ -641,6 +641,41 @@ final class UninstallTests: XCTestCase {
         XCTAssertNil(RemovalPlan(app: app, relatedItems: []).selectedUsage)
     }
 
+    @MainActor
+    func testBatchStopsAfterCancellation() async throws {
+        try makeApp(relativePath: "Editor.app")
+        try makeApp(relativePath: "Reader.app")
+        let plans = scanner.discover().map { RemovalPlan(app: $0, relatedItems: []) }
+        var attempted: [URL] = []
+        let result = await AppRemoval.runBatch(plans, isInUse: { _ in false }, execute: { plan in
+            attempted.append(plan.app.url)
+            return RemovalResult(moved: [], problems: [], wasCancelled: true)
+        })
+        XCTAssertEqual(attempted, [plans[0].app.url])
+        XCTAssertTrue(result.wasCancelled)
+    }
+
+    @MainActor
+    func testBatchPreflightsEveryPlanBeforeMovingAndRejectsOverlappingPaths() async throws {
+        try makeApp(relativePath: "Editor.app")
+        try makeApp(relativePath: "Reader.app")
+        let plans = scanner.discover().map { RemovalPlan(app: $0, relatedItems: []) }
+        let duplicate = await AppRemoval.runBatch([plans[0], plans[0]], isInUse: { _ in false }, execute: { _ in
+            XCTFail("No overlapping item may begin to move")
+            return RemovalResult(moved: [], problems: [])
+        })
+        XCTAssertTrue(duplicate.attempted.isEmpty)
+        XCTAssertFalse(duplicate.problems.isEmpty)
+
+        try FileManager.default.moveItem(at: plans[1].app.url, to: plans[1].app.url.appendingPathExtension("old"))
+        let result = await AppRemoval.runBatch(plans, isInUse: { _ in false }, execute: { _ in
+            XCTFail("No item may move when a later plan has changed")
+            return RemovalResult(moved: [], problems: [])
+        })
+        XCTAssertTrue(result.attempted.isEmpty)
+        XCTAssertFalse(result.problems.isEmpty)
+    }
+
     func testCSVQuotesSeparatorsAndPreventsFormulaInterpretation() {
         XCTAssertEqual(csvTextField("Editor, \"Pro\"\n2026"), "\"Editor, \"\"Pro\"\"\n2026\"")
         XCTAssertEqual(csvTextField("  =1+1"), "\"'  =1+1\"")

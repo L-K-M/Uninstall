@@ -59,7 +59,14 @@ struct ContentView: View {
             .frame(minWidth: 440, idealWidth: 550)
 
             Group {
-                if let row = model.selectedRow {
+                if model.batchSelection.count > 1 {
+                    VStack(spacing: 12) {
+                        ContentUnavailableView("\(model.batchSelection.count) Apps Selected", systemImage: "square.stack")
+                        Button("Review Batch…") { model.prepareBatch(relatedIDs: checkedFiles) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(model.removingName != nil)
+                    }
+                } else if let row = model.selectedRow {
                     details(for: row)
                 } else if let lastReceipt = model.receipt {
                     VStack(spacing: 0) {
@@ -148,6 +155,11 @@ struct ContentView: View {
             RemovalReview(plan: plan, cancel: { model.pendingPlan = nil },
                           confirm: { model.confirmRemoval(plan) })
         }
+        .sheet(item: $model.pendingBatch) { batch in
+            BatchRemovalReview(batch: batch,
+                               cancel: { model.pendingBatch = nil },
+                               confirm: { model.confirmBatch(batch) })
+        }
         .alert(item: $model.notice) { notice in
             Alert(title: Text(notice.title), message: Text(notice.message), dismissButton: .default(Text("OK")))
         }
@@ -194,7 +206,16 @@ struct ContentView: View {
         @Bindable var model = model
         let rows = visibleRows
 
-        return Table(rows, selection: $model.selection, sortOrder: tableSortOrder) {
+        let selection = Binding(
+            get: { model.batchSelection },
+            set: { ids in
+                let hidden = model.batchSelection.subtracting(rows.map(\.id))
+                let selected = ids.union(hidden)
+                model.batchSelection = selected
+                model.selection = selected.count == 1 ? selected.first : nil
+            }
+        )
+        return Table(rows, selection: selection, sortOrder: tableSortOrder) {
             TableColumn("App", value: \.name) { row in
                 HStack(spacing: 8) {
                     AppIcon(url: row.app.url, size: 24)
@@ -234,7 +255,7 @@ struct ContentView: View {
             .width(min: 100, ideal: 112, max: 140)
         }
         .contextMenu(forSelectionType: String.self) { ids in
-            if let id = ids.first, let row = rows.first(where: { $0.id == id }) {
+            if ids.count == 1, let id = ids.first, let row = rows.first(where: { $0.id == id }) {
                 rowActions(for: row)
             }
         }
@@ -262,6 +283,16 @@ struct ContentView: View {
             Button("Copy Path") { model.copyPath(row.app) }
             if model.isRunning(row.app), !row.app.isProtected {
                 Button("Quit") { model.quit(row.app) }
+                Button("Quit and Review Removal…") {
+                    Task {
+                        if await model.quitExactCopy(row.app) {
+                            model.prepareRemoval(for: row, relatedIDs: checkedFiles(for: row))
+                        } else {
+                            model.notice = RemovalNotice(title: "Couldn’t quit \(row.app.name)",
+                                                         message: "Quit it manually before reviewing removal.")
+                        }
+                    }
+                }
             }
         }
         .disabled(model.removingName != nil)
@@ -337,9 +368,7 @@ struct ContentView: View {
                 if !receipt.problems.isEmpty {
                     // Failures first: a card that opens with a green tick and buries
                     // the problem under it reads as a success.
-                    Label(receipt.problems.count == 1 ? "One file couldn’t be moved"
-                                                      : "\(receipt.problems.count) files couldn’t be moved",
-                          systemImage: "exclamationmark.triangle.fill")
+                    Label("Some selected items couldn’t be moved", systemImage: "exclamationmark.triangle.fill")
                         .font(.callout.weight(.medium))
                         .foregroundStyle(.orange)
                     ForEach(receipt.problems, id: \.self) { problem in
@@ -745,7 +774,7 @@ struct ContentView: View {
     }
 
     private func exportCurrentList() {
-        guard model.pendingPlan == nil, model.removingName == nil else { return }
+        guard model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil else { return }
         var lines = ["Name,Bundle ID,Path,Measured Bytes,Last Opened"]
         for row in visibleRows {
             let cells = [csvTextField(row.app.name), csvTextField(row.app.bundleIdentifier ?? ""),
@@ -766,7 +795,7 @@ struct ContentView: View {
     }
 
     private func scan(includingContainers: Bool) {
-        guard model.pendingPlan == nil, model.removingName == nil else { return }
+        guard model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil else { return }
         partialApprovalsByApp.removeAll()
         model.receipt = nil
         model.refresh(includingContainers: includingContainers)
@@ -886,5 +915,50 @@ private struct RemovalReview: View {
             Spacer(minLength: 8)
             Text(usage.map(diskSize) ?? "Not measured").font(.caption).monospacedDigit()
         }
+    }
+}
+
+
+private struct BatchRemovalReview: View {
+    let batch: RemovalBatch
+    let cancel: () -> Void
+    let confirm: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Move \(batch.plans.count) apps to Trash?").font(.title2.weight(.semibold))
+            Text(batch.totalUsage.map { "Selected to move · \(diskSize($0))" } ?? "Combined size not measured")
+                .font(.callout).monospacedDigit()
+            Text("Review every path below. Space stays in use until the Trash is emptied.")
+                .foregroundStyle(.secondary)
+            if batch.plans.contains(where: { !$0.relatedItems.isEmpty }) {
+                Text("Related files are matched by bundle ID. Copies outside scanned folders may share them.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(batch.plans) { plan in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(plan.app.name).fontWeight(.medium)
+                            Text(displayedPath(plan.app.url)).textSelection(.enabled)
+                            ForEach(plan.relatedItems) { item in
+                                Text(displayedPath(item.url)).textSelection(.enabled)
+                            }
+                            Text(plan.selectedUsage.map(diskSize) ?? "Size not measured")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(minHeight: 80, idealHeight: 260, maxHeight: 360)
+            HStack {
+                Spacer()
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Button("Move to Trash", role: .destructive, action: confirm)
+            }
+        }
+        .padding(22)
+        .frame(width: 560)
     }
 }

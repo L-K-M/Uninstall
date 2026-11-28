@@ -20,6 +20,36 @@ struct RemovalPlan: Identifiable, Sendable {
     }
 }
 
+struct RemovalBatch: Identifiable {
+    let id = UUID()
+    let plans: [RemovalPlan]
+
+    var paths: [String] {
+        plans.flatMap { plan in [plan.app.url.path] + plan.relatedItems.map(\.url.path) }
+    }
+
+    var totalUsage: DiskUsage? {
+        let usages = plans.compactMap(\.selectedUsage)
+        guard usages.count == plans.count else { return nil }
+        return DiskUsage(bytes: usages.reduce(0) { $0 + $1.bytes },
+                         isComplete: usages.allSatisfy(\.isComplete))
+    }
+
+    var hasOverlappingPaths: Bool {
+        let paths = paths.sorted()
+        if Set(paths).count != paths.count { return true }
+        let targets = Set(paths)
+        for path in paths {
+            var parent = URL(fileURLWithPath: path).deletingLastPathComponent()
+            while parent.path != "/" && !parent.path.isEmpty {
+                if targets.contains(parent.path) { return true }
+                parent.deleteLastPathComponent()
+            }
+        }
+        return false
+    }
+}
+
 /// One item that reached the Trash, and where it landed.
 struct MovedItem: Sendable {
     let original: URL
@@ -35,7 +65,61 @@ struct RemovalResult: Sendable {
     var trashed: [MovedItem] = []
 }
 
+struct BatchRemovalResult {
+    var attempted: [(RemovalPlan, RemovalResult)] = []
+    var problems: [String] = []
+    var wasCancelled = false
+}
+
 enum AppRemoval {
+    static func verificationProblem(_ plan: RemovalPlan) -> String? {
+        let app = plan.app
+        if app.isProtected { return "\(app.name) is protected." }
+        guard isUnchanged(app.url, identity: app.identity) else { return changedMessage(app.url) }
+
+        for file in plan.relatedItems {
+            guard let identity = file.identity, file.canRemove else {
+                return "\(file.url.path) could not be verified. Scan again before removing it."
+            }
+            guard isUnchanged(file.url, identity: identity) else { return changedMessage(file.url) }
+        }
+        return nil
+    }
+
+    @MainActor
+    static func runBatch(
+        _ plans: [RemovalPlan],
+        isInUse: (RemovalPlan) -> Bool,
+        execute: (RemovalPlan) async -> RemovalResult = { plan in
+            await Task.detached { perform(plan) }.value
+        }
+    ) async -> BatchRemovalResult {
+        let batch = RemovalBatch(plans: plans)
+        guard !batch.hasOverlappingPaths else {
+            return BatchRemovalResult(problems: ["Some selected paths overlap. Review them separately."])
+        }
+        let initialProblem = await Task.detached {
+            plans.lazy.compactMap(verificationProblem).first
+        }.value
+        if let initialProblem { return BatchRemovalResult(problems: [initialProblem]) }
+
+        var batchResult = BatchRemovalResult()
+        for plan in plans {
+            if isInUse(plan) {
+                batchResult.problems.append("\(plan.app.name) or another copy started running.")
+                break
+            }
+            let result = await execute(plan)
+            batchResult.attempted.append((plan, result))
+            batchResult.problems.append(contentsOf: result.problems)
+            if result.wasCancelled || !result.problems.isEmpty {
+                batchResult.wasCancelled = result.wasCancelled
+                break
+            }
+        }
+        return batchResult
+    }
+
     static func perform(
         _ plan: RemovalPlan,
         moveWithAuthorization: (InstalledApp) throws -> URL? = AdministratorTrash.move,
@@ -46,20 +130,11 @@ enum AppRemoval {
         }
     ) -> RemovalResult {
         let app = plan.app
-        guard !app.isProtected else {
-            return RemovalResult(moved: [], problems: ["\(app.name) is protected."])
+        if let problem = verificationProblem(plan) {
+            return RemovalResult(moved: [], problems: [problem])
         }
-
-        var items: [(url: URL, identity: FileIdentity)] = [(app.url, app.identity)]
-        for file in plan.relatedItems {
-            guard let identity = file.identity, file.canRemove else {
-                return RemovalResult(moved: [], problems: ["\(file.url.path) could not be verified. Scan again before removing it."])
-            }
-            items.append((file.url, identity))
-        }
-        if let changed = items.first(where: { !isUnchanged($0.url, identity: $0.identity) }) {
-            return RemovalResult(moved: [], problems: [changedMessage(changed.url)])
-        }
+        let related = plan.relatedItems.compactMap { file in file.identity.map { (url: file.url, identity: $0) } }
+        let items = [(url: app.url, identity: app.identity)] + related
 
         var moved: [URL] = []
         var problems: [String] = []
