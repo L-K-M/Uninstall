@@ -324,6 +324,8 @@ struct ContentView: View {
                 Image(systemName: "checkmark.circle")
                     .accessibilityHidden(true)
                 Text(status)
+            } else if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || filter != .all {
+                Text("\(visibleRows.count) of \(model.rows.count) match")
             } else {
                 Text("\(visibleRows.count) \(visibleRows.count == 1 ? "app" : "apps")")
             }
