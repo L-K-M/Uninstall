@@ -22,6 +22,8 @@ func csvTextField(_ value: String) -> String {
 }
 
 struct ContentView: View {
+    let research: AppResearchSession
+
     @State private var model = AppModel()
     @State private var search = ""
     // Explicit per-item decisions, kept across rescans. An item that has never been
@@ -368,8 +370,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     identityHeader(for: row)
-                    AppResearchPanel(app: row.app)
-                        .id(ObjectIdentifier(row))
+                    AppResearchPanel(app: row.app, research: research)
                     if let footprint = row.footprint {
                         storageCard(for: footprint)
                         relatedFiles(for: row, footprint: footprint)
@@ -888,47 +889,27 @@ private struct AppIcon: View {
 
 private struct AppResearchPanel: View {
     let app: InstalledApp
-
-    private enum Phase {
-        case ready
-        case lookingUp
-        case summarizing(AIResearchProvider)
-        case result(AppResearch.Identification)
-        case needsKey(String)
-        case failed(String)
-    }
-
-    private struct Request: Equatable {
-        enum Start: Equatable {
-            case catalog
-            case summary
-        }
-
-        let id = UUID()
-        let start: Start
-    }
+    let research: AppResearchSession
 
     @AppStorage(AIResearchProvider.preferenceKey) private var aiProvider: AIResearchProvider = .openAI
-    @State private var phase: Phase = .ready
-    @State private var request: Request?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            switch phase {
-            case .ready:
-                Button {
-                    start(.catalog)
-                } label: {
-                    Label("What is this?", systemImage: "questionmark.circle")
-                }
-                Text("Uses this app’s name and bundle ID. If Apple and Homebrew can’t identify it, Uninstall can ask \(aiProvider.name) to search the web.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            case .lookingUp:
-                progress("Looking up the app…")
+            switch research.phase(for: app) {
+            case .idle, .lookingUp:
+                ProgressView("Checking the Mac App Store and Homebrew…").controlSize(.small)
+            case .needsSummary:
+                summaryButton
+            case .catalogUnavailable:
+                Text("The catalog lookup couldn’t finish.").foregroundStyle(.secondary)
+                summaryButton
             case .summarizing:
-                progress("Searching and summarizing…")
-            case .result(.catalog(let profile)):
+                HStack {
+                    ProgressView("Searching and summarizing…").controlSize(.small)
+                    Spacer()
+                    Button("Cancel") { research.cancelSummary(app) }
+                }
+            case .catalog(let profile):
                 Text(verbatim: profile.title).font(.subheadline.weight(.semibold))
                 if let publisher = profile.publisher {
                     Text(verbatim: publisher).font(.caption).foregroundStyle(.secondary)
@@ -938,94 +919,50 @@ private struct AppResearchPanel: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                 Link("View on \(profile.sourceName)", destination: profile.sourceURL)
-            case .result(.summary(let summary, let provider)):
+            case .summary(let summary, let provider):
                 Text("AI Summary · \(provider.name)").font(.subheadline.weight(.semibold))
                 Text(summary.linkedExplanation)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-            case .needsKey(let message):
+            case .needsKey(let provider, let message) where provider == aiProvider:
                 Text(verbatim: message).foregroundStyle(.secondary)
-                SettingsLink { Text("Open Settings") }
+                HStack {
+                    SettingsLink { Text("Open Settings") }
+                    Button("Try Again", action: summarize)
+                }
+            case .needsKey:
+                summaryButton
             case .failed(let message):
                 Text(verbatim: message).foregroundStyle(.secondary)
-                Button("Try Again") { start(.catalog) }
+                Button("Try Again", action: summarize)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: request) {
-            guard let request else { return }
-            await research(request)
+        .task(id: AppResearchSession.Subject(app)) {
+            guard !Task.isCancelled else { return }
+            research.lookUpIfNeeded(app)
         }
         .onReceive(NotificationCenter.default.publisher(for: .uninstallAIKeySaved)) { notification in
-            if notification.object as? String == aiProvider.rawValue, case .needsKey = phase {
-                start(.summary)
-            }
-        }
-        .onChange(of: aiProvider) {
-            switch phase {
-            case .needsKey: start(.summary)
-            case .summarizing: reset()
-            default: break
-            }
-        }
-        .onDisappear(perform: reset)
-    }
-
-    private func progress(_ label: String) -> some View {
-        HStack {
-            ProgressView(label).controlSize(.small)
-            Spacer()
-            Button("Cancel", action: reset)
-        }
-    }
-
-    private func start(_ start: Request.Start) {
-        phase = start == .catalog ? .lookingUp : .summarizing(aiProvider)
-        request = Request(start: start)
-    }
-
-    private func reset() {
-        request = nil
-        phase = .ready
-    }
-
-    private func research(_ current: Request) async {
-        do {
-            let result: AppResearch.Identification
-            switch current.start {
-            case .catalog:
-                result = try await AppResearch.identify(app) {
-                    try await summarize(current)
-                }
-            case .summary:
-                let (summary, provider) = try await summarize(current)
-                result = .summary(summary, provider)
-            }
-            guard !Task.isCancelled, request == current else { return }
-            phase = .result(result)
-        } catch is CancellationError {
-            if request == current { reset() }
-        } catch {
-            guard !Task.isCancelled, request == current else { return }
-            if let failure = error as? AIAppResearch.Failure, case .summarizing(let provider) = phase {
-                let message = failure.message(for: provider)
-                switch failure {
-                case .missingKey, .rejectedKey: phase = .needsKey(message)
-                default: phase = .failed(message)
-                }
-            } else {
-                phase = .failed((error as? LocalizedError)?.errorDescription ?? "The lookup couldn’t finish. Try again.")
+            if notification.object as? String == aiProvider.rawValue,
+               case .needsKey(let provider, _) = research.phase(for: app), provider == aiProvider {
+                summarize()
             }
         }
     }
 
-    private func summarize(_ current: Request) async throws -> (AIAppResearch.Summary, AIResearchProvider) {
-        guard !Task.isCancelled, request == current else { throw CancellationError() }
-        let provider = aiProvider
-        phase = .summarizing(provider)
-        let key = try AIResearchKeychain.load(for: provider)
-        let summary = try await AIAppResearch.summarize(app, provider: provider, apiKey: key)
-        return (summary, provider)
+    private var summaryButton: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button(action: summarize) {
+                Label("What is this?", systemImage: "questionmark.circle")
+            }
+            Text("Ask \(aiProvider.name) to search the web using this app’s name and bundle ID.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func summarize() {
+        research.summarize(app, provider: aiProvider)
     }
 }
 

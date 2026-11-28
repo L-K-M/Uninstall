@@ -706,57 +706,108 @@ final class UninstallTests: XCTestCase {
     }
 
     @MainActor
-    func testAppIdentificationUsesCatalogResultWithoutRequestingAI() async throws {
+    func testAppResearchSharesPendingAndCompletedLookupsAcrossSelectionChanges() async throws {
         try makeApp(relativePath: "Editor.app")
-        let app = try XCTUnwrap(scanner.discover().first)
+        try makeApp(relativePath: "Other.app")
+        let installed = scanner.discover()
+        let app = try XCTUnwrap(installed.first { $0.name == "Editor" })
+        let other = try XCTUnwrap(installed.first { $0.name == "Other" })
         let url = try XCTUnwrap(URL(string: "https://apps.apple.com/app/id102"))
         let profile = AppResearch.Profile(title: "Editor", publisher: nil, summary: "Edits documents.",
                                           sourceName: "Mac App Store", sourceURL: url)
-
-        let result = try await AppResearch.identify(app, lookupCatalog: { _ in profile }) {
+        var lookups: [String: Int] = [:]
+        let research = AppResearchSession(lookup: {
+            lookups[$0.id, default: 0] += 1
+            return $0.id == app.id ? profile : nil
+        }, requestSummary: { _, _ in
             XCTFail("A catalog match must never issue a paid AI request")
             throw AIAppResearch.Failure.unavailable
+        })
+
+        research.lookUpIfNeeded(app)
+        research.lookUpIfNeeded(other)
+        research.lookUpIfNeeded(app)
+        XCTAssertEqual(research.phase(for: app), .lookingUp)
+        try await waitFor {
+            research.phase(for: app) == .catalog(profile) && research.phase(for: other) == .needsSummary
         }
 
-        guard case .catalog(let matched) = result else { return XCTFail("Expected a catalog result") }
-        XCTAssertEqual(matched, profile)
+        let rescanned = try XCTUnwrap(scanner.discover().first { $0.id == app.id })
+        research.lookUpIfNeeded(rescanned)
+        research.summarize(rescanned, provider: .openAI)
+        XCTAssertEqual(research.phase(for: rescanned), .catalog(profile))
+        research.lookUpIfNeeded(other)
+        XCTAssertEqual(research.phase(for: other), .needsSummary)
+        XCTAssertEqual(lookups, [app.id: 1, other.id: 1])
     }
 
     @MainActor
-    func testAppIdentificationRequestsAIOnceWhenCatalogCannotSupplyAProfile() async throws {
+    func testAppResearchCachesCatalogMissesAndManualAISummaries() async throws {
         try makeApp(relativePath: "Editor.app")
         let app = try XCTUnwrap(scanner.discover().first)
         let url = try XCTUnwrap(URL(string: "https://editor.example/guide"))
         let summary = AIAppResearch.Summary(explanation: "Edits documents.", sources: [url])
 
-        for catalogError in [nil, URLError(.timedOut)] {
-            var calls = 0
-            let result = try await AppResearch.identify(app, lookupCatalog: { _ in
+        for catalogError in [nil, URLError(.timedOut), URLError(.cancelled)] {
+            var lookups = 0
+            var providers: [AIResearchProvider] = []
+            let research = AppResearchSession(lookup: { _ in
+                lookups += 1
                 if let catalogError { throw catalogError }
                 return nil
-            }) {
-                calls += 1
-                return (summary, .venice)
-            }
-            guard case .summary(let matched, let provider) = result else { return XCTFail("Expected an AI result") }
-            XCTAssertEqual(matched, summary)
-            XCTAssertEqual(provider, .venice)
-            XCTAssertEqual(calls, 1)
+            }, requestSummary: { _, provider in
+                providers.append(provider)
+                return summary
+            })
+
+            let fallback: AppResearchSession.Phase = catalogError == nil ? .needsSummary : .catalogUnavailable
+            research.lookUpIfNeeded(app)
+            try await waitFor { research.phase(for: app) == fallback }
+            research.lookUpIfNeeded(app)
+            XCTAssertEqual(research.phase(for: app), fallback)
+            XCTAssertTrue(providers.isEmpty, "Selecting an app must not request a paid AI search")
+
+            research.summarize(app, provider: .venice)
+            research.lookUpIfNeeded(app)
+            research.summarize(app, provider: .openAI)
+            XCTAssertEqual(research.phase(for: app), .summarizing)
+            try await waitFor { research.phase(for: app) == .summary(summary, .venice) }
+            research.lookUpIfNeeded(app)
+            research.summarize(app, provider: .openAI)
+            XCTAssertEqual(research.phase(for: app), .summary(summary, .venice))
+            XCTAssertEqual(lookups, 1)
+            XCTAssertEqual(providers, [.venice])
         }
     }
 
     @MainActor
-    func testAppIdentificationDoesNotRequestAIAfterCancellation() async throws {
-        try makeApp(relativePath: "Editor.app")
+    func testAppResearchInvalidatesCachedResultWhenInstallationChanges() async throws {
+        let appURL = try makeApp(relativePath: "Editor.app")
         let app = try XCTUnwrap(scanner.discover().first)
+        var lookedUpVersions: [String?] = []
+        let research = AppResearchSession(lookup: {
+            lookedUpVersions.append($0.version)
+            return nil
+        })
+        research.lookUpIfNeeded(app)
+        try await waitFor { research.phase(for: app) == .needsSummary }
 
-        do {
-            _ = try await AppResearch.identify(app, lookupCatalog: { _ in throw URLError(.cancelled) }) {
-                XCTFail("Cancellation must never start a paid AI request")
-                throw AIAppResearch.Failure.unavailable
-            }
-            XCTFail("Expected cancellation")
-        } catch is CancellationError {}
+        var updated = app
+        updated.version = "2.0"
+        XCTAssertEqual(research.phase(for: updated), .idle)
+        research.lookUpIfNeeded(updated)
+        try await waitFor { research.phase(for: updated) == .needsSummary }
+
+        try FileManager.default.moveItem(at: appURL, to: appURL.deletingPathExtension())
+        try makeApp(relativePath: "Editor.app")
+        var replacement = try XCTUnwrap(scanner.discover().first)
+        replacement.version = updated.version
+        XCTAssertEqual(replacement.id, updated.id)
+        XCTAssertNotEqual(replacement.identity, updated.identity)
+        XCTAssertEqual(research.phase(for: replacement), .idle)
+        research.lookUpIfNeeded(replacement)
+        try await waitFor { research.phase(for: replacement) == .needsSummary }
+        XCTAssertEqual(lookedUpVersions, [app.version, "2.0", "2.0"])
     }
 
     func testAppResearchSkipsRequestsWithoutABundleID() async throws {
