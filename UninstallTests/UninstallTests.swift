@@ -257,6 +257,108 @@ final class UninstallTests: XCTestCase {
         XCTAssertTrue(longName.hasPrefix("App ("))
     }
 
+    func testRelatedSelectionDefaultsToCachesAndLogsOnly() throws {
+        try makeApp(relativePath: "Editor.app")
+        let items = try makeRelatedItems()
+        XCTAssertFalse(items.isEmpty)
+
+        let selection = RelatedSelection(allowsRelatedRemoval: true, items: items)
+        XCTAssertEqual(selection.selectedIDs, Set(items.filter { $0.category.selectedByDefault }.map(\.id)))
+        XCTAssertTrue(selection.isComplete)
+        XCTAssertEqual(selection.selectedBytes,
+                       items.filter { selection.selectedIDs.contains($0.id) }
+                           .reduce(0) { $0 + $1.usage.bytes })
+    }
+
+    func testRelatedSelectionHonoursExplicitChecksAndUnchecks() throws {
+        try makeApp(relativePath: "Editor.app")
+        let items = try makeRelatedItems()
+        let cache = try XCTUnwrap(items.first { $0.category == .cache })
+        let logs = try XCTUnwrap(items.first { $0.category == .logs })
+        let preferences = try XCTUnwrap(items.first { $0.category == .preferences })
+
+        // Unchecking the cache keeps the log, which the user never decided about.
+        let checked = RelatedSelection(allowsRelatedRemoval: true, items: items)
+            .deselecting(cache).selecting(preferences)
+        XCTAssertEqual(checked.selectedIDs, Set([logs.id, preferences.id]))
+        XCTAssertEqual(checked.selectedBytes, logs.usage.bytes + preferences.usage.bytes)
+
+        let none = checked.selectingNone()
+        XCTAssertTrue(none.selectedIDs.isEmpty)
+        XCTAssertEqual(none.selectedBytes, 0)
+
+        let all = none.selectingAll()
+        XCTAssertEqual(all.selectedIDs, Set(items.filter(\.canRemove).map(\.id)))
+    }
+
+    func testPartiallyMeasuredFolderRequiresAnExplicitCheck() throws {
+        try makeApp(relativePath: "Editor.app")
+        let locked = library.appendingPathComponent("Caches/\(identifier)/Locked", isDirectory: true)
+        try makeFile(at: locked.appendingPathComponent("data"))
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+
+        let app = try XCTUnwrap(scanner.discover().first)
+        let item = try XCTUnwrap(scanner.measure(app).relatedItems.first)
+        XCTAssertTrue(item.requiresExplicitSelection)
+        let selection = RelatedSelection(allowsRelatedRemoval: true, items: [item])
+        XCTAssertTrue(selection.selectedIDs.isEmpty)
+        XCTAssertTrue(selection.selectingAll().selectedIDs.isEmpty)
+        XCTAssertEqual(selection.selecting(item).selectedIDs, [item.id])
+        XCTAssertFalse(selection.selecting(item).isComplete)
+    }
+
+    func testRelatedSelectionKeepsDecisionsForItemsDiscoveredLater() throws {
+        try makeApp(relativePath: "Editor.app")
+        let first = try makeRelatedItems()
+        let cache = try XCTUnwrap(first.first { $0.category == .cache })
+        let preferences = try XCTUnwrap(first.first { $0.category == .preferences })
+
+        // The user unchecks the cache and checks the preferences.
+        let decided = RelatedSelection(allowsRelatedRemoval: true, items: first)
+            .deselecting(cache).selecting(preferences)
+
+        // A rescan finds a saved-state folder that was not there before.
+        let savedState = library.appendingPathComponent("Saved Application State/\(identifier).savedState")
+        try makeFile(at: savedState.appendingPathComponent("data"))
+        let rescanned = try makeRelatedItems()
+        let savedItem = try XCTUnwrap(rescanned.first { $0.url.path == savedState.path })
+
+        let carried = RelatedSelection(allowsRelatedRemoval: true, items: rescanned,
+                                       checked: decided.checked, unchecked: decided.unchecked)
+        XCTAssertFalse(carried.selectedIDs.contains(cache.id), "an unchecked item stays unchecked")
+        XCTAssertTrue(carried.selectedIDs.contains(preferences.id), "a checked item stays checked")
+        XCTAssertFalse(carried.selectedIDs.contains(savedItem.id),
+                       "a newly discovered non-default item is not selected")
+    }
+
+    func testRelatedSelectionIsEmptyForSharedAndUnverifiableRows() throws {
+        try makeApp(relativePath: "Editor.app")
+        let items = try makeRelatedItems()
+        XCTAssertFalse(items.isEmpty)
+
+        XCTAssertTrue(RelatedSelection(allowsRelatedRemoval: false, items: items).selectedIDs.isEmpty)
+
+        // An item that cannot be verified never counts, even if explicitly checked.
+        let cache = try XCTUnwrap(items.first { $0.category == .cache })
+        let unverifiable = RelatedItem(url: cache.url, category: .cache, identity: nil,
+                                       usage: .unavailable)
+        let forced = RelatedSelection(allowsRelatedRemoval: true, items: [unverifiable],
+                                      checked: [unverifiable.id])
+        XCTAssertTrue(forced.selectedIDs.isEmpty)
+        XCTAssertEqual(forced.selectedBytes, 0)
+    }
+
+    /// Creates the related files the other tests use and returns the measured items.
+    private func makeRelatedItems() throws -> [RelatedItem] {
+        try makeFile(at: library.appendingPathComponent("Caches/\(identifier)/data"))
+        try makeFile(at: library.appendingPathComponent("Logs/\(identifier)/data"))
+        try makeFile(at: library.appendingPathComponent("Preferences/\(identifier).plist"))
+        try makeFile(at: library.appendingPathComponent("Application Support/\(identifier)/data"))
+        let app = try XCTUnwrap(scanner.discover().first)
+        return scanner.measure(app).relatedItems
+    }
+
     func testMeasurementPrioritizesSelectionWithoutDroppingOtherApps() {
         XCTAssertEqual(ScanCoordinator.measurementOrder(count: 4, preferring: 2), [2, 0, 1, 3])
         XCTAssertEqual(ScanCoordinator.measurementOrder(count: 4, preferring: nil), [0, 1, 2, 3])
