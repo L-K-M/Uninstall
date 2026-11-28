@@ -368,7 +368,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     identityHeader(for: row)
-                    AppResearchButton(app: row.app)
+                    AppResearchPanel(app: row.app)
                         .id(ObjectIdentifier(row))
                     if let footprint = row.footprint {
                         storageCard(for: footprint)
@@ -886,23 +886,6 @@ private struct AppIcon: View {
     }
 }
 
-private struct AppResearchButton: View {
-    let app: InstalledApp
-    @State private var showingResearch = false
-
-    var body: some View {
-        Button {
-            showingResearch = true
-        } label: {
-            Label("Research App…", systemImage: "magnifyingglass")
-        }
-        .controlSize(.small)
-        .popover(isPresented: $showingResearch, arrowEdge: .bottom) {
-            AppResearchPanel(app: app)
-        }
-    }
-}
-
 private struct AppResearchPanel: View {
     let app: InstalledApp
 
@@ -916,20 +899,27 @@ private struct AppResearchPanel: View {
 
     @State private var phase: Phase = .ready
     @State private var request: UUID?
+    @State private var showingWebResults = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(verbatim: title).font(.headline)
+            if case .ready = phase, !showingWebResults {
+                Text("Online research uses this app’s name and bundle ID when available.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             switch phase {
             case .ready:
                 if app.bundleIdentifier == nil {
-                    Text("This app has no bundle ID to match against a public listing.")
+                    Text("Catalog lookup needs a bundle ID.")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Look up this app’s name and bundle ID with Apple and Homebrew.")
-                        .foregroundStyle(.secondary)
-                    Button("Look Up Online", action: startLookup)
-                        .buttonStyle(.borderedProminent)
+                    Button(action: startLookup) {
+                        Label("Look Up Online", systemImage: "magnifyingglass")
+                    }
+                    .help("Look up this app with Apple and Homebrew")
                 }
             case .loading:
                 HStack {
@@ -941,6 +931,7 @@ private struct AppResearchPanel: View {
                     }
                 }
             case .found(let profile):
+                Text(verbatim: profile.title).font(.subheadline.weight(.semibold))
                 if let publisher = profile.publisher {
                     Text(verbatim: publisher).font(.caption).foregroundStyle(.secondary)
                 }
@@ -958,14 +949,19 @@ private struct AppResearchPanel: View {
                 Button("Try Again", action: startLookup)
             }
             if let url = AppResearch.webSearchURL(for: app) {
-                Link(destination: url) {
-                    Label("Search the Web", systemImage: "arrow.up.right.square")
+                if showingWebResults {
+                    InlineWebSearch(url: url) { showingWebResults = false }
+                } else {
+                    Button {
+                        showingWebResults = true
+                    } label: {
+                        Label("Search the Web", systemImage: "globe")
+                    }
+                    .help("Search DuckDuckGo for this app")
                 }
-                .help("Search DuckDuckGo in your browser using this app’s name and bundle ID")
             }
         }
-        .padding(16)
-        .frame(width: 350, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: request) {
             guard let request else { return }
             await lookUp(request)
@@ -974,11 +970,6 @@ private struct AppResearchPanel: View {
             request = nil
             phase = .ready
         }
-    }
-
-    private var title: String {
-        if case .found(let profile) = phase { return profile.title }
-        return "About \(app.name)"
     }
 
     private func startLookup() {

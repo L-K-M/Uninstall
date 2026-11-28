@@ -17,6 +17,7 @@
 		7B51B10174A0255297119BE6 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB3E0248A76CC1BDEAEF34CD /* ContentView.swift */; };
 		893123AD4D84273C7C546005 /* AppScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C72D0733EA128F70B54DD8D /* AppScanner.swift */; };
 		EF7DAB6A21134DDD84913B34 /* AppResearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC48E533A55F43B4A63FD0B3 /* AppResearch.swift */; };
+		A457C6EEE6394D3BB238AD51 /* InlineWebSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04CAC2134C9144B3B176089A /* InlineWebSearch.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -42,6 +43,7 @@
 		FB3E0248A76CC1BDEAEF34CD /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		FC019E86CA33C2E8BD392D08 /* AdministratorTrash.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdministratorTrash.swift; sourceTree = "<group>"; };
 		EC48E533A55F43B4A63FD0B3 /* AppResearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppResearch.swift; sourceTree = "<group>"; };
+		04CAC2134C9144B3B176089A /* InlineWebSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineWebSearch.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -81,6 +83,7 @@
 				EC48E533A55F43B4A63FD0B3 /* AppResearch.swift */,
 				8C72D0733EA128F70B54DD8D /* AppScanner.swift */,
 				FB3E0248A76CC1BDEAEF34CD /* ContentView.swift */,
+				04CAC2134C9144B3B176089A /* InlineWebSearch.swift */,
 				379F339D3CDFEAAADAD71E38 /* UninstallApp.swift */,
 				A7C1000000000000000000A1 /* Assets.xcassets */,
 			);
@@ -194,6 +197,7 @@
 				EF7DAB6A21134DDD84913B34 /* AppResearch.swift in Sources */,
 				893123AD4D84273C7C546005 /* AppScanner.swift in Sources */,
 				7B51B10174A0255297119BE6 /* ContentView.swift in Sources */,
+				A457C6EEE6394D3BB238AD51 /* InlineWebSearch.swift in Sources */,
 				02E0E92CAECAFF739F0D356A /* UninstallApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

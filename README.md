@@ -13,7 +13,7 @@ Open `Uninstall.xcodeproj` in Xcode and run the **Uninstall** scheme on your Mac
 
 ## Research an app
 
-Select an app and choose **Research App…** to look up its name and bundle ID with Apple and Homebrew. Uninstall starts the lookup when you choose **Look Up Online**. A matching listing shows a short description and a link to its source. Choose **Search the Web** to search DuckDuckGo in your browser using the app’s name and bundle ID when available.
+Select an app to see **Look Up Online** and **Search the Web** in its details. A catalog lookup uses the app’s name and bundle ID with Apple and Homebrew and shows a description and source link when it finds a match. Web search uses DuckDuckGo and shows results in the same pane. **Open in Browser** opens the search in your browser.
 
 ## What it measures
 
