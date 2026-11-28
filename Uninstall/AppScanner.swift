@@ -31,11 +31,12 @@ struct InstalledApp: Identifiable, Sendable {
 struct DiskUsage: Sendable {
     let bytes: Int64
     let isComplete: Bool
+    var hasOnlyUnreadableChildren = false
 
     static let unavailable = DiskUsage(bytes: 0, isComplete: false)
 }
 
-enum RelatedCategory: String, Sendable {
+enum RelatedCategory: String, CaseIterable, Sendable {
     case cache = "Cache"
     case logs = "Logs"
     case preferences = "Preferences"
@@ -82,7 +83,11 @@ struct RelatedItem: Identifiable, Sendable {
     let usage: DiskUsage
     var needsContainerScan = false
 
-    var canRemove: Bool { identity != nil && usage.isComplete }
+    var canRemove: Bool {
+        identity != nil && !needsContainerScan && (usage.isComplete || usage.hasOnlyUnreadableChildren)
+    }
+
+    var requiresExplicitSelection: Bool { canRemove && !usage.isComplete }
 }
 
 struct AppFootprint: Sendable {
@@ -402,10 +407,15 @@ private struct DiskMeasurement {
         guard type == mode_t(S_IFDIR) else { return .unavailable }
 
         var complete = true
+        var hasOtherFailure = false
         guard let contents = FileManager.default.enumerator(
             at: url, includingPropertiesForKeys: nil, options: [],
-            errorHandler: { _, _ in
+            errorHandler: { failedURL, error in
                 complete = false
+                let error = error as NSError
+                let isPermissionError = (error.domain == NSPOSIXErrorDomain && [Int(EACCES), Int(EPERM)].contains(error.code))
+                    || (error.domain == NSCocoaErrorDomain && error.code == CocoaError.fileReadNoPermission.rawValue)
+                if failedURL.path == url.path || !isPermissionError { hasOtherFailure = true }
                 return true
             }
         ) else { return .unavailable }
@@ -416,17 +426,19 @@ private struct DiskMeasurement {
             var info = stat()
             guard lstat(child.path, &info) == 0 else {
                 complete = false
+                if errno != EACCES && errno != EPERM { hasOtherFailure = true }
                 continue
             }
             let childType = info.st_mode & mode_t(S_IFMT)
             if info.st_dev != root.st_dev {
                 if childType == mode_t(S_IFDIR) { contents.skipDescendants() }
                 complete = false
+                hasOtherFailure = true
             } else if childType == mode_t(S_IFREG) {
                 bytes += measureFile(info)
             }
         }
-        return DiskUsage(bytes: bytes, isComplete: complete)
+        return DiskUsage(bytes: bytes, isComplete: complete, hasOnlyUnreadableChildren: !complete && !hasOtherFailure)
     }
 
     private mutating func measureFile(_ info: stat) -> Int64 {

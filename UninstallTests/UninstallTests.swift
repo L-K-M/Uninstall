@@ -291,6 +291,23 @@ final class UninstallTests: XCTestCase {
         XCTAssertEqual(all.selectedIDs, Set(items.filter(\.canRemove).map(\.id)))
     }
 
+    func testPartiallyMeasuredFolderRequiresAnExplicitCheck() throws {
+        try makeApp(relativePath: "Editor.app")
+        let locked = library.appendingPathComponent("Caches/\(identifier)/Locked", isDirectory: true)
+        try makeFile(at: locked.appendingPathComponent("data"))
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+
+        let app = try XCTUnwrap(scanner.discover().first)
+        let item = try XCTUnwrap(scanner.measure(app).relatedItems.first)
+        XCTAssertTrue(item.requiresExplicitSelection)
+        let selection = RelatedSelection(allowsRelatedRemoval: true, items: [item])
+        XCTAssertTrue(selection.selectedIDs.isEmpty)
+        XCTAssertTrue(selection.selectingAll().selectedIDs.isEmpty)
+        XCTAssertEqual(selection.selecting(item).selectedIDs, [item.id])
+        XCTAssertFalse(selection.selecting(item).isComplete)
+    }
+
     func testRelatedSelectionKeepsDecisionsForItemsDiscoveredLater() throws {
         try makeApp(relativePath: "Editor.app")
         let first = try makeRelatedItems()

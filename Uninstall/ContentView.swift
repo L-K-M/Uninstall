@@ -23,6 +23,7 @@ struct ContentView: View {
     // later scan are selected the same way as the ones found the first time.
     @State private var checkedByApp: [String: Set<String>] = [:]
     @State private var uncheckedByApp: [String: Set<String>] = [:]
+    @State private var partialApprovalsByApp: [String: Set<String>] = [:]
 
     private var visibleRows: [AppRow] {
         let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -385,6 +386,12 @@ struct ContentView: View {
                 if !selectable.isEmpty && !selectionDisabled {
                     Button("All") { selectAll(items, in: row) }
                         .buttonStyle(.borderless)
+                    Button("Defaults") {
+                        checkedByApp[row.id] = nil
+                        uncheckedByApp[row.id] = nil
+                        partialApprovalsByApp[row.id] = nil
+                    }
+                    .buttonStyle(.borderless)
                     Button("None") { selectNone(items, in: row) }
                         .buttonStyle(.borderless)
                 }
@@ -462,6 +469,9 @@ struct ContentView: View {
             if item.needsContainerScan {
                 Button("Scan Including App Containers") { scan(includingContainers: true) }
                     .disabled(model.isScanning || model.removingName != nil)
+            } else if item.requiresExplicitSelection {
+                Text("Some contents could not be read. Select this folder explicitly to move it and its contents.")
+                    .foregroundStyle(.secondary)
             } else if let note = item.category.note {
                 Text(note)
                     .foregroundStyle(.secondary)
@@ -474,12 +484,14 @@ struct ContentView: View {
         let updated = selection(for: row).selectingAll()
         checkedByApp[row.id] = updated.checked
         uncheckedByApp[row.id] = updated.unchecked
+        partialApprovalsByApp[row.id] = updated.partialApprovals
     }
 
     private func selectNone(_ items: [RelatedItem], in row: AppRow) {
         let updated = selection(for: row).selectingNone()
         checkedByApp[row.id] = updated.checked
         uncheckedByApp[row.id] = updated.unchecked
+        partialApprovalsByApp[row.id] = updated.partialApprovals
     }
 
     // MARK: Footer
@@ -555,7 +567,8 @@ struct ContentView: View {
                             && !row.hasOtherInstallations && !row.app.isProtected,
                          items: row.footprint?.relatedItems ?? [],
                          checked: checkedByApp[row.id] ?? [],
-                         unchecked: uncheckedByApp[row.id] ?? [])
+                         unchecked: uncheckedByApp[row.id] ?? [],
+                         partialApprovals: partialApprovalsByApp[row.id] ?? [])
     }
 
     private func checkedFiles(for row: AppRow) -> Set<String> {
@@ -571,10 +584,13 @@ struct ContentView: View {
                 : selection(for: row).deselecting(item)
             checkedByApp[row.id] = updated.checked
             uncheckedByApp[row.id] = updated.unchecked
+        partialApprovalsByApp[row.id] = updated.partialApprovals
         }
     }
 
     private func scan(includingContainers: Bool) {
+        guard model.pendingPlan == nil, model.removingName == nil else { return }
+        partialApprovalsByApp.removeAll()
         model.refresh(includingContainers: includingContainers)
     }
 
