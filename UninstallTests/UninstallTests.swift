@@ -457,6 +457,65 @@ final class UninstallTests: XCTestCase {
         XCTAssertFalse(footprint.isComplete)
     }
 
+    func testLastOpenedLabelBuckets() throws {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        func label(_ seconds: TimeInterval) -> String {
+            lastOpenedLabel(now.addingTimeInterval(-seconds), now: now)
+        }
+        func absolute(_ seconds: TimeInterval) -> String {
+            now.addingTimeInterval(-seconds).formatted(date: .abbreviated, time: .omitted)
+        }
+        XCTAssertEqual(label(-60), absolute(-60), "a future date falls back to absolute")
+        XCTAssertEqual(label(0), "Just now")
+        XCTAssertEqual(label(59), "Just now")
+        XCTAssertEqual(label(60), "1 min ago")
+        XCTAssertEqual(label(3_599), "59 mins ago")
+        XCTAssertEqual(label(3_600), "1 hr ago")
+        XCTAssertEqual(label(86_399), "23 hrs ago")
+        XCTAssertEqual(label(86_400), "1 day ago")
+        XCTAssertEqual(label(604_799), "6 days ago")
+        XCTAssertEqual(label(604_800), absolute(604_800), "past a week it falls back to absolute")
+    }
+
+    func testSearchMatchesNameBundleIDAndPath() throws {
+        try makeApp(relativePath: "Utilities/Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+
+        XCTAssertTrue(appMatchesSearchTerm(app, ""))
+        XCTAssertTrue(appMatchesSearchTerm(app, "   "))
+        XCTAssertTrue(appMatchesSearchTerm(app, "editor"), "case-insensitive name")
+        let vendorPrefix = identifier.split(separator: ".").dropLast().joined(separator: ".")
+        XCTAssertTrue(appMatchesSearchTerm(app, vendorPrefix), "bundle identifier prefix")
+        XCTAssertTrue(appMatchesSearchTerm(app, "utili"), "a path component")
+        XCTAssertTrue(appMatchesSearchTerm(app, "Utilities/Editor.app"))
+        XCTAssertFalse(appMatchesSearchTerm(app, "photoshop"))
+    }
+
+    func testAppFilterMatchesRowsByState() throws {
+        try makeApp(relativePath: "Editor.app")
+        try makeFile(at: library.appendingPathComponent("Caches/\(identifier)/data"))
+        let app = try XCTUnwrap(scanner.discover().first)
+        var row = AppRow(app: app)
+
+        XCTAssertTrue(AppModel.row(row, matches: .all, isRunning: false))
+        XCTAssertTrue(AppModel.row(row, matches: .removable, isRunning: false))
+        XCTAssertFalse(AppModel.row(row, matches: .protectedApps, isRunning: false))
+        XCTAssertTrue(AppModel.row(row, matches: .running, isRunning: true))
+        XCTAssertFalse(AppModel.row(row, matches: .running, isRunning: false))
+        XCTAssertFalse(AppModel.row(row, matches: .relatedFiles, isRunning: false))
+
+        row.footprint = scanner.measure(app)
+        XCTAssertTrue(AppModel.row(row, matches: .relatedFiles, isRunning: false))
+
+        let protected = InstalledApp(id: app.id, url: app.url, name: app.name,
+                                     bundleIdentifier: app.bundleIdentifier, identity: app.identity,
+                                     lastOpened: app.lastOpened, isProtected: true,
+                                     vendorUninstaller: nil)
+        let protectedRow = AppRow(app: protected)
+        XCTAssertTrue(AppModel.row(protectedRow, matches: .protectedApps, isRunning: false))
+        XCTAssertFalse(AppModel.row(protectedRow, matches: .removable, isRunning: false))
+    }
+
     @discardableResult
     private func makeApp(relativePath: String, bundleIdentifier: String? = nil) throws -> URL {
         let app = apps.appendingPathComponent(relativePath, isDirectory: true).standardizedFileURL
