@@ -13,7 +13,7 @@ Open `Uninstall.xcodeproj` in Xcode and run the **Uninstall** scheme on your Mac
 
 ## What it measures
 
-Uninstall scans `/Applications`, `~/Applications`, and `/System/Applications`, including apps in subfolders. It uses Spotlight’s last-used date and locally stores launch dates for installed apps it sees running. Apps with neither date show **Unknown**.
+Uninstall scans `/Applications`, `~/Applications`, and `/System/Applications`, including apps in subfolders. It uses Spotlight’s last-used date and locally stores launch dates for installed apps it sees running. Apps with neither date show **Unknown**. Choose **Hide Used in Last 6 Months** from the app filter to hide recent and currently running apps. Apps with an unknown last-opened date stay visible unless they are running.
 
 The size column estimates allocated disk space for the app bundle and related files identified by bundle ID in the current user’s Library. For protected apps, Uninstall measures the app bundle. Choose **Scan Including App Containers** in the scan menu to measure those folders for removable apps. macOS may prompt for access. Inaccessible files are marked as unavailable, and incomplete totals are shown as lower bounds.
 

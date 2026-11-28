@@ -216,6 +216,7 @@ enum AppFilter: String, CaseIterable, Sendable, Identifiable {
     case relatedFiles
     case running
     case protectedApps
+    case hideRecentlyUsed
 
     var id: String { rawValue }
 
@@ -226,6 +227,7 @@ enum AppFilter: String, CaseIterable, Sendable, Identifiable {
         case .relatedFiles: "Has Related Files"
         case .running: "Running"
         case .protectedApps: "Protected"
+        case .hideRecentlyUsed: "Hide Used in Last 6 Months"
         }
     }
 }
@@ -323,7 +325,8 @@ final class AppModel {
         checkedApps.removeAll()
     }
 
-    static func row(_ row: AppRow, matches filter: AppFilter, isRunning: Bool) -> Bool {
+    static func row(_ row: AppRow, matches filter: AppFilter, isRunning: Bool,
+                    now: Date = .now, calendar: Calendar = .current) -> Bool {
         switch filter {
         case .all:
             return true
@@ -335,6 +338,11 @@ final class AppModel {
             return isRunning
         case .protectedApps:
             return row.app.isProtected
+        case .hideRecentlyUsed:
+            guard !isRunning else { return false }
+            guard let lastOpened = row.lastOpened,
+                  let cutoff = calendar.date(byAdding: .month, value: -6, to: now) else { return true }
+            return lastOpened < cutoff
         }
     }
 

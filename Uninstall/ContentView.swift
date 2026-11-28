@@ -36,9 +36,11 @@ struct ContentView: View {
     @State private var filter: AppFilter = .all
 
     private var visibleRows: [AppRow] {
-        model.orderedRows.filter {
+        let now = Date.now
+        let calendar = Calendar.current
+        return model.orderedRows.filter {
             appMatchesSearchTerm($0.app, search)
-                && AppModel.row($0, matches: filter, isRunning: model.isRunning($0.app))
+                && AppModel.row($0, matches: filter, isRunning: model.isRunning($0.app), now: now, calendar: calendar)
         }
     }
 
@@ -269,8 +271,10 @@ struct ContentView: View {
             if rows.isEmpty {
                 if model.isDiscovering && model.rows.isEmpty {
                     ProgressView("Finding installed apps…")
-                } else if !search.isEmpty || filter != .all {
+                } else if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ContentUnavailableView.search(text: search)
+                } else if filter != .all, !model.rows.isEmpty {
+                    ContentUnavailableView("No Apps Match This Filter", systemImage: "line.3.horizontal.decrease.circle")
                 } else if !model.incompleteLocations.isEmpty {
                     ContentUnavailableView("Scan Incomplete", systemImage: "exclamationmark.triangle",
                                            description: Text("Some app locations couldn’t be scanned."))

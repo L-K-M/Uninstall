@@ -660,6 +660,34 @@ final class UninstallTests: XCTestCase {
     }
 
     @MainActor
+    func testRecentlyUsedFilterUsesSixCalendarMonthsAndKeepsUnknownDates() throws {
+        try makeApp(relativePath: "Editor.app")
+        let fixture = try XCTUnwrap(scanner.discover().first)
+        let app = InstalledApp(id: fixture.id, url: fixture.url, name: fixture.name,
+                               bundleIdentifier: fixture.bundleIdentifier, identity: fixture.identity,
+                               lastOpened: nil, isProtected: false, vendorUninstaller: nil)
+        let row = AppRow(app: app, observedLaunch: nil, hasOtherInstallations: false)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2024, month: 8, day: 31)))
+        let cutoff = try XCTUnwrap(calendar.date(from: DateComponents(year: 2024, month: 2, day: 29)))
+
+        func isVisible(running: Bool = false) -> Bool {
+            AppModel.row(row, matches: .hideRecentlyUsed, isRunning: running, now: now, calendar: calendar)
+        }
+
+        XCTAssertTrue(isVisible())
+        XCTAssertFalse(isVisible(running: true))
+        row.observedLaunch = cutoff.addingTimeInterval(-1)
+        XCTAssertTrue(isVisible())
+        XCTAssertFalse(isVisible(running: true))
+        row.observedLaunch = cutoff
+        XCTAssertFalse(isVisible())
+        row.observedLaunch = now
+        XCTAssertFalse(isVisible())
+    }
+
+    @MainActor
     func testLocalRemovalClearsDuplicateFlagAndKeepsOtherFootprint() throws {
         try makeApp(relativePath: "Editor.app")
         try makeApp(relativePath: "Alternate/Editor.app")
