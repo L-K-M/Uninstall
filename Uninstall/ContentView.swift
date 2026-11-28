@@ -6,28 +6,35 @@ private func diskSize(_ bytes: Int64) -> String {
 }
 
 private func diskSize(_ usage: DiskUsage) -> String {
-    if usage.isComplete { return diskSize(usage.bytes) }
+    if usage.isComplete { return usage.bytes == 0 ? "None" : diskSize(usage.bytes) }
     return usage.bytes > 0 ? "≥ " + diskSize(usage.bytes) : "Unavailable"
 }
 
-private func displayedPath(_ url: URL) -> String {
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
-    return url.path.hasPrefix(home + "/") ? "~" + url.path.dropFirst(home.count) : url.path
+func displayedPath(_ url: URL, homePath: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String {
+    url.path.hasPrefix(homePath + "/") ? "~" + url.path.dropFirst(homePath.count) : url.path
 }
 
 struct ContentView: View {
     @State private var model = AppModel()
     @State private var search = ""
-    @State private var sortOrder = [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)]
+    // Explicit per-item decisions, kept across rescans. An item that has never been
+    // decided falls back to its category default, so related files discovered by a
+    // later scan are selected the same way as the ones found the first time.
     @State private var checkedByApp: [String: Set<String>] = [:]
+    @State private var uncheckedByApp: [String: Set<String>] = [:]
+
+    @FocusState private var searchFocused: Bool
+    @State private var filter: AppFilter = .all
 
     private var visibleRows: [AppRow] {
-        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return model.rows.filter {
-            term.isEmpty || $0.name.localizedStandardContains(term)
-                || $0.app.bundleIdentifier?.localizedStandardContains(term) == true
+        model.orderedRows.filter {
+            appMatchesSearchTerm($0.app, search)
+                && AppModel.row($0, matches: filter, isRunning: model.isRunning($0.app))
         }
-        .sorted(by: compare)
+    }
+
+    private var tableSortOrder: Binding<[KeyPathComparator<AppRow>]> {
+        Binding(get: { model.frozenRowRanks == nil ? model.sortOrder : [] }, set: { model.sortOrder = $0 })
     }
 
     var body: some View {
@@ -35,6 +42,8 @@ struct ContentView: View {
 
         HSplitView {
             VStack(spacing: 0) {
+                searchField
+                Divider()
                 appList
                 Divider()
                 statusBar
@@ -66,21 +75,23 @@ struct ContentView: View {
 
             ToolbarItem(placement: .automatic) {
                 Menu {
-                    Button("Largest First") { sortOrder = [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)] }
-                    Button("Smallest First") { sortOrder = [KeyPathComparator(\AppRow.totalSortValue)] }
-                    Button("Recently Opened") { sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue, order: .reverse)] }
-                    Button("Least Recently Opened") { sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue)] }
-                    Button("Name") { sortOrder = [KeyPathComparator(\AppRow.name)] }
+                    sortItem("Largest First", order: [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)])
+                    sortItem("Smallest First", order: [KeyPathComparator(\AppRow.totalSortValue)])
+                    sortItem("Recently Opened", order: [KeyPathComparator(\AppRow.lastOpenedSortValue, order: .reverse)])
+                    sortItem("Least Recently Opened", order: [KeyPathComparator(\AppRow.lastOpenedSortValue)])
+                    sortItem("Name", order: [KeyPathComparator(\AppRow.name)])
                 } label: {
                     Label("Sort Apps", systemImage: "arrow.up.arrow.down")
                 }
             }
 
             ToolbarItem(placement: .automatic) {
-                TextField("Search apps", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 180)
-                    .accessibilityLabel("Search apps")
+                Picker(selection: $filter) {
+                    ForEach(AppFilter.allCases) { Text($0.title).tag($0) }
+                } label: {
+                    Label("Filter Apps", systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .pickerStyle(.menu)
             }
         }
         .task { model.start() }
@@ -95,9 +106,21 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshRunningApps()
         }
-        .onChange(of: search) {
-            if !visibleRows.contains(where: { $0.id == model.selection }) {
-                model.selection = nil
+        .onReceive(NotificationCenter.default.publisher(for: .uninstallFocusSearch)) { _ in
+            searchFocused = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .uninstallScanAgain)) { _ in
+            scan(includingContainers: false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .uninstallScanIncludingContainers)) { _ in
+            scan(includingContainers: true)
+        }
+        .onExitCommand {
+            // Escape clears an active search before it does anything else.
+            if !search.isEmpty {
+                search = ""
+            } else {
+                searchFocused = false
             }
         }
         .sheet(item: $model.pendingPlan) { plan in
@@ -109,18 +132,59 @@ struct ContentView: View {
         }
     }
 
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField("Search apps", text: $search)
+                .focused($searchFocused)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Search apps")
+                .accessibilityValue(search.isEmpty ? "Empty" : search)
+            if !search.isEmpty {
+                Button {
+                    search = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+    }
+
+    private func sortItem(_ title: String, order: [KeyPathComparator<AppRow>]) -> some View {
+        Button {
+            model.sortOrder = order
+        } label: {
+            if model.sortOrder == order {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
+    }
+
     private var appList: some View {
         @Bindable var model = model
         let rows = visibleRows
 
-        return Table(rows, selection: $model.selection, sortOrder: $sortOrder) {
+        return Table(rows, selection: $model.selection, sortOrder: tableSortOrder) {
             TableColumn("App", value: \.name) { row in
                 HStack(spacing: 8) {
                     AppIcon(url: row.app.url, size: 24)
                     Text(row.name).lineLimit(1)
+                    if model.isRunning(row.app) {
+                        Image(systemName: "circle.fill").imageScale(.small)
+                            .foregroundStyle(.green)
+                            .accessibilityLabel("\(row.name) is running")
+                    }
                 }
                 .padding(.vertical, 2)
-                .contextMenu { rowActions(for: row) }
             }
             .width(min: 160, ideal: 245)
 
@@ -134,29 +198,34 @@ struct ContentView: View {
                 }
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
-                .contextMenu { rowActions(for: row) }
             }
             .width(min: 92, ideal: 104, max: 130)
 
             TableColumn("Last Opened", value: \.lastOpenedSortValue) { row in
-                Group {
-                    if let date = row.lastOpened {
-                        Text(date, format: .dateTime.year().month(.abbreviated).day())
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("Unknown").foregroundStyle(.tertiary)
-                    }
+                if let date = row.lastOpened {
+                    Text(lastOpenedLabel(date))
+                        .help(date.formatted(date: .complete, time: .shortened))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Unknown").foregroundStyle(.tertiary)
                 }
-                .contextMenu { rowActions(for: row) }
             }
             .width(min: 100, ideal: 112, max: 140)
+        }
+        .contextMenu(forSelectionType: String.self) { ids in
+            if let id = ids.first, let row = rows.first(where: { $0.id == id }) {
+                rowActions(for: row)
+            }
         }
         .overlay {
             if rows.isEmpty {
                 if model.isScanning && model.rows.isEmpty {
                     ProgressView("Finding installed apps…")
-                } else if !search.isEmpty {
+                } else if !search.isEmpty || filter != .all {
                     ContentUnavailableView.search(text: search)
+                } else if !model.incompleteLocations.isEmpty {
+                    ContentUnavailableView("Scan Incomplete", systemImage: "exclamationmark.triangle",
+                                           description: Text("Some app locations couldn’t be scanned."))
                 } else {
                     ContentUnavailableView("No Apps Found", systemImage: "macwindow")
                 }
@@ -166,16 +235,15 @@ struct ContentView: View {
 
     @ViewBuilder
     private func rowActions(for row: AppRow) -> some View {
-        Button("Open") { model.open(row.app) }
-            .disabled(model.removingName != nil)
-        Button("Reveal in Finder") { model.reveal(row.app) }
-            .disabled(model.removingName != nil)
-        Button("Copy Path") { model.copyPath(row.app) }
-            .disabled(model.removingName != nil)
-        if model.isRunning(row.app), !row.app.isProtected {
-            Button("Quit") { model.quit(row.app) }
-                .disabled(model.removingName != nil)
+        Group {
+            Button("Open") { model.open(row.app) }
+            Button("Reveal in Finder") { model.reveal(row.app.url) }
+            Button("Copy Path") { model.copyPath(row.app) }
+            if model.isRunning(row.app), !row.app.isProtected {
+                Button("Quit") { model.quit(row.app) }
+            }
         }
+        .disabled(model.removingName != nil)
     }
 
     private var statusBar: some View {
@@ -211,19 +279,10 @@ struct ContentView: View {
     private func details(for row: AppRow) -> some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    HStack(alignment: .center, spacing: 12) {
-                        AppIcon(url: row.app.url, size: 48)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(row.name).font(.title2.weight(.semibold))
-                            Text(displayedPath(row.app.url))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                        }
-                    }
+                VStack(alignment: .leading, spacing: 20) {
+                    identityHeader(for: row)
                     if let footprint = row.footprint {
-                        storage(for: footprint)
+                        storageCard(for: footprint)
                         relatedFiles(for: row, footprint: footprint)
                     } else {
                         ProgressView("Measuring storage…").controlSize(.small)
@@ -239,145 +298,401 @@ struct ContentView: View {
         }
     }
 
-    private func storage(for footprint: AppFootprint) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
+    // MARK: Identity header
+
+    private func identityHeader(for row: AppRow) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                AppIcon(url: row.app.url, size: 56)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.name)
+                        .font(.title2.weight(.semibold))
+                        .textSelection(.enabled)
+                    if let version = row.app.version {
+                        Text("Version \(version)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(displayedPath(row.app.url))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+            }
+
+            let chips = statusChips(for: row)
+            if !chips.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(chips) { chip in
+                        StatusChip(chip: chip)
+                    }
+                }
+            }
+        }
+    }
+
+    private func statusChips(for row: AppRow) -> [AppStatusChip] {
+        var chips: [AppStatusChip] = []
+        if row.app.isProtected {
+            chips.append(AppStatusChip(title: "Protected", systemImage: "lock",
+                                       explanation: "Uninstall shows this app’s size but will not move it."))
+        }
+        if model.isRunning(row.app) {
+            chips.append(AppStatusChip(title: "Running", systemImage: "play",
+                                       explanation: "Quit this app before removing it."))
+        }
+        if row.hasOtherInstallations {
+            chips.append(AppStatusChip(title: "Duplicate install", systemImage: "rectangle.2.onrectangle",
+                                       explanation: "Another installed copy uses the same bundle ID, so related files are shared and cannot be removed."))
+        }
+        if row.app.vendorUninstaller != nil {
+            chips.append(AppStatusChip(title: "Vendor uninstaller", systemImage: "wrench.and.screwdriver",
+                                       explanation: "The vendor ships its own uninstaller next to the app. Click to open it.",
+                                       action: { model.openVendorUninstaller(for: row) }))
+        }
+        return chips
+    }
+
+    // MARK: Storage
+
+    private func storageCard(for footprint: AppFootprint) -> some View {
+        let relatedUsage = DiskUsage(bytes: footprint.relatedBytes,
+                                     isComplete: footprint.relatedInventoryComplete
+                                         && footprint.relatedItems.allSatisfy(\.usage.isComplete))
+        let total = footprint.totalBytes
+        let appShare = total > 0 ? CGFloat(footprint.bundle.bytes) / CGFloat(total) : 0
+        let relatedShare = total > 0 ? CGFloat(footprint.relatedBytes) / CGFloat(total) : 0
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline) {
                 Text("Storage").font(.headline)
                 Spacer()
-                Text(diskSize(DiskUsage(bytes: footprint.totalBytes, isComplete: footprint.isComplete)))
+                Text(diskSize(DiskUsage(bytes: total, isComplete: footprint.isComplete)))
                     .font(.headline).monospacedDigit()
             }
-            storageLine("App", value: diskSize(footprint.bundle))
-            let relatedUsage = DiskUsage(bytes: footprint.relatedBytes,
-                                         isComplete: footprint.relatedInventoryComplete
-                                             && footprint.relatedItems.allSatisfy(\.usage.isComplete))
-            storageLine("Related Files", value: diskSize(relatedUsage))
+
+            if total > 0 {
+                GeometryReader { geometry in
+                    ZStack(alignment: .leading) {
+                        // The track is only visible when something is unmeasured: it is
+                        // the part of the picture we cannot size, not a zero.
+                        if !footprint.isComplete {
+                            RoundedRectangle(cornerRadius: 2).fill(Color.secondary.opacity(0.18))
+                        }
+                        HStack(spacing: 2) {
+                            if appShare > 0 {
+                                segment(width: geometry.size.width * appShare, color: Color.accentColor)
+                            }
+                            if relatedShare > 0 {
+                                segment(width: geometry.size.width * relatedShare,
+                                        color: Color.accentColor.opacity(0.4))
+                            }
+                        }
+                    }
+                }
+                .frame(height: 8)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .accessibilityElement()
+                .accessibilityLabel("Storage breakdown")
+                .accessibilityValue(storageBarDescription(app: diskSize(footprint.bundle),
+                                                          related: diskSize(relatedUsage),
+                                                          unmeasured: !footprint.isComplete))
+
+                HStack(spacing: 14) {
+                    legend(Color.accentColor, "App", diskSize(footprint.bundle))
+                    legend(Color.accentColor.opacity(0.4), "Related Files", diskSize(relatedUsage))
+                    if !footprint.isComplete {
+                        legend(Color.secondary.opacity(0.18), "Unmeasured", "")
+                    }
+                }
+            }
+
+            Text("Allocated space for the app bundle and the related files Uninstall can identify. "
+                + "Space stays in use until the Trash is emptied. Shared storage and snapshots can affect how much becomes available.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             if !footprint.isComplete {
-                Label("Some files couldn’t be measured.", systemImage: "info.circle")
+                if footprint.relatedItems.contains(where: \.needsContainerScan) {
+                    Label("App container not yet scanned.", systemImage: "info.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !footprint.bundle.isComplete || !footprint.relatedInventoryComplete
+                || footprint.relatedItems.contains(where: { !$0.needsContainerScan && !$0.usage.isComplete }) {
+                Label("Some sizes are unavailable, so the measured total may be lower.",
+                      systemImage: "info.circle")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
     }
 
-    private func storageLine(_ label: String, value: String) -> some View {
-        HStack {
-            Text(label)
-            Spacer()
-            Text(value).monospacedDigit()
-        }
-        .foregroundStyle(.secondary)
+    private func storageBarDescription(app: String, related: String, unmeasured: Bool) -> String {
+        "App \(app), related files \(related)"
+            + (unmeasured ? ", plus files that could not be measured" : "")
     }
+
+    private func segment(width: CGFloat, color: Color) -> some View {
+        RoundedRectangle(cornerRadius: 2)
+            .fill(color)
+            .frame(width: width)
+    }
+
+    private func legend(_ color: Color, _ label: String, _ value: String) -> some View {
+        HStack(spacing: 5) {
+            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 8, height: 8)
+            Text(label).foregroundStyle(.secondary)
+            if !value.isEmpty {
+                Text(value).monospacedDigit()
+            }
+        }
+        .font(.caption)
+    }
+
+    // MARK: Related files
 
     private func relatedFiles(for row: AppRow, footprint: AppFootprint) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let items = footprint.relatedItems
+        let selectable = items.filter(\.canRemove)
+        let selectionDisabled = !model.hasCompleteDiscovery || row.hasOtherInstallations
+            || row.app.isProtected || model.removingName != nil
+
+        return VStack(alignment: .leading, spacing: 10) {
             Divider()
-            Text("Related Files").font(.headline)
-            if row.hasOtherInstallations {
-                Text("Another installed copy uses the same bundle ID. Its related files are shared.")
+
+            HStack(alignment: .firstTextBaseline) {
+                Text("Related Files").font(.headline)
+                Spacer()
+                if !selectable.isEmpty && !selectionDisabled {
+                    Button("All") { selectAll(items, in: row) }
+                        .buttonStyle(.borderless)
+                    Button("None") { selectNone(items, in: row) }
+                        .buttonStyle(.borderless)
+                }
+            }
+            .font(.caption)
+
+            if !model.incompleteLocations.isEmpty {
+                Text("Some app locations couldn’t be scanned. Related files may be shared with another copy.")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(model.incompleteLocations, id: \.self) { url in
+                    Text(displayedPath(url)).font(.caption).textSelection(.enabled)
+                }
+            } else if !model.hasCompleteDiscovery {
+                Text("Related-file choices become available after app discovery.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if row.hasOtherInstallations {
+                Text("Another installed copy uses the same bundle ID, so its related files are shared. "
+                    + "They are never selected.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if row.app.isProtected {
+                Text("Storage covers the app bundle only.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if items.isEmpty {
+                Text("No related files found.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("Caches and logs are selected by default; preferences, saved data and "
+                    + "containers are not.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if row.app.isProtected {
-                Text("Storage covers the app bundle.").foregroundStyle(.secondary)
-            } else if footprint.relatedItems.isEmpty {
-                Text("No related files found.").foregroundStyle(.secondary)
-            }
-            ForEach(footprint.relatedItems) { item in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Toggle(item.category.rawValue, isOn: binding(for: item, in: row))
-                            .toggleStyle(.checkbox)
-                            .disabled(!item.canRemove || row.hasOtherInstallations || row.app.isProtected
-                                      || model.removingName != nil)
-                        Spacer()
-                        Text(item.needsContainerScan ? "Scan needed" : diskSize(item.usage)).monospacedDigit()
-                    }
-                    Text(displayedPath(item.url))
-                        .textSelection(.enabled)
-                    if item.needsContainerScan {
-                        Text("Choose Scan Including App Containers to measure this folder.")
-                            .foregroundStyle(.secondary)
-                    } else if let note = item.category.note {
-                        Text(note)
+
+            ForEach(fileGroups, id: \.title) { group in
+                let members = items.filter { group.categories.contains($0.category) }
+                if !members.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(group.title).font(.caption.weight(.semibold))
+                        Text(group.note).font(.caption).foregroundStyle(.secondary)
+                        ForEach(members) { item in
+                            relatedFileRow(item, row: row, selectionDisabled: selectionDisabled)
+                        }
                     }
                 }
-                .font(.caption)
             }
         }
     }
 
-    private func controls(for row: AppRow) -> some View {
-        let disabled = row.app.isProtected || model.isRunning(row.app) || model.removingName != nil
-        let selected = checkedFiles(for: row)
+    private var fileGroups: [(title: String, note: String, categories: [RelatedCategory])] {
+        [("Caches and Logs", "Usually regenerate as the app is used.", [.cache, .logs, .diagnostics]),
+         ("Settings and Support", "May contain preferences, documents, or saved state.", [.preferences, .support, .savedState]),
+         ("Website Data", "May include sign-in data.", [.webData]),
+         ("Integrations", "May affect background helpers or other apps.", [.scripts, .launchAgent, .preferencePane, .plugin, .quickLook]),
+         ("App Containers", "May contain documents and other app data.", [.container])]
+    }
 
-        return VStack(alignment: .leading, spacing: 8) {
-            if row.app.isProtected {
-                Label("This app is protected.", systemImage: "lock")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if model.isRunning(row.app) {
-                Label("Quit this app before removing it.", systemImage: "info.circle")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            HStack {
-                if row.app.vendorUninstaller != nil {
-                    Button("Open Vendor Uninstaller") { model.openVendorUninstaller(for: row) }
-                        .disabled(model.removingName != nil)
-                }
-                Spacer(minLength: 0)
-                Menu {
-                    Button("Remove App Only") { model.prepareRemoval(for: row, relatedIDs: []) }
-                        .disabled(disabled)
-                    Button("Remove App and Selected Files") { model.prepareRemoval(for: row, relatedIDs: selected) }
-                        .disabled(disabled || selected.isEmpty || row.hasOtherInstallations)
+    private func relatedFileRow(_ item: RelatedItem, row: AppRow, selectionDisabled: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Toggle(item.category.rawValue, isOn: binding(for: item, in: row))
+                    .toggleStyle(.checkbox)
+                    .disabled(!item.canRemove || selectionDisabled)
+                Spacer(minLength: 4)
+                Text(item.needsContainerScan ? "Scan needed" : diskSize(item.usage))
+                    .monospacedDigit()
+                Button {
+                    model.reveal(item.url)
                 } label: {
-                    Label("Remove…", systemImage: "trash")
+                    Image(systemName: "arrow.up.forward.app")
                 }
-                .fixedSize()
-                .disabled(disabled)
+                .buttonStyle(.borderless)
+                .help("Show in Finder")
+                .disabled(model.removingName != nil)
+            }
+            Text(displayedPath(item.url))
+                .textSelection(.enabled)
+            if item.needsContainerScan {
+                Button("Scan Including App Containers") { scan(includingContainers: true) }
+                    .disabled(model.isScanning || model.removingName != nil)
+            } else if let note = item.category.note {
+                Text(note)
+                    .foregroundStyle(.secondary)
             }
         }
+        .font(.caption)
+    }
+
+    private func selectAll(_ items: [RelatedItem], in row: AppRow) {
+        let updated = selection(for: row).selectingAll()
+        checkedByApp[row.id] = updated.checked
+        uncheckedByApp[row.id] = updated.unchecked
+    }
+
+    private func selectNone(_ items: [RelatedItem], in row: AppRow) {
+        let updated = selection(for: row).selectingNone()
+        checkedByApp[row.id] = updated.checked
+        uncheckedByApp[row.id] = updated.unchecked
+    }
+
+    // MARK: Footer
+
+    private func controls(for row: AppRow) -> some View {
+        let blocked = row.app.isProtected || model.isRunning(row.app) || model.removingName != nil
+        let sharedData = row.hasOtherInstallations
+        let selected = checkedFiles(for: row)
+        let removeFiles = !selected.isEmpty && !sharedData
+        let primaryTitle = removeFiles ? "Review & Remove…" : "Remove App Only…"
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if let chip = statusChips(for: row).first {
+                Label(chip.title, systemImage: chip.systemImage)
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(chip.explanation)
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if selected.isEmpty && !sharedData {
+                Text("No related files selected — only the app bundle will move.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if sharedData {
+                Text("Only the app bundle can move while another copy shares its data.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Selected to remove")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(selectedBytesLabel(for: row))
+                        .font(.callout.weight(.medium)).monospacedDigit()
+                }
+                Spacer(minLength: 8)
+
+                Button {
+                    model.reveal(row.app.url)
+                } label: {
+                    Image(systemName: "arrow.up.forward.app")
+                        .font(.body)
+                }
+                .buttonStyle(.borderless)
+                .help("Show in Finder")
+                .disabled(model.removingName != nil)
+
+                if removeFiles {
+                    Button("App Only") { model.prepareRemoval(for: row, relatedIDs: []) }
+                        .buttonStyle(.borderless)
+                        .disabled(blocked)
+                }
+
+                Button(primaryTitle) {
+                    model.prepareRemoval(for: row, relatedIDs: selected)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(blocked)
+            }
+        }
+    }
+
+    private func selectedBytesLabel(for row: AppRow) -> String {
+        guard let footprint = row.footprint else { return "—" }
+        let current = selection(for: row)
+        let bundle = footprint.bundle.bytes
+        let complete = footprint.bundle.isComplete && current.isComplete
+        return diskSize(DiskUsage(bytes: bundle + current.selectedBytes, isComplete: complete))
+    }
+
+    /// The selection rules for one row, including whether the row allows related
+    /// removal at all. A duplicate install or a protected app never does, so its
+    /// footer total and its primary action agree with its toggles.
+    private func selection(for row: AppRow) -> RelatedSelection {
+        RelatedSelection(allowsRelatedRemoval: model.hasCompleteDiscovery
+                            && !row.hasOtherInstallations && !row.app.isProtected,
+                         items: row.footprint?.relatedItems ?? [],
+                         checked: checkedByApp[row.id] ?? [],
+                         unchecked: uncheckedByApp[row.id] ?? [])
     }
 
     private func checkedFiles(for row: AppRow) -> Set<String> {
-        checkedByApp[row.id] ?? Set((row.footprint?.relatedItems ?? [])
-            .filter { $0.canRemove && $0.category.selectedByDefault }.map(\.id))
+        selection(for: row).selectedIDs
     }
 
     private func binding(for item: RelatedItem, in row: AppRow) -> Binding<Bool> {
         Binding {
-            !row.hasOtherInstallations && !row.app.isProtected && checkedFiles(for: row).contains(item.id)
+            selection(for: row).selectedIDs.contains(item.id)
         } set: { checked in
-            var items = checkedFiles(for: row)
-            if checked {
-                items.insert(item.id)
-            } else {
-                items.remove(item.id)
-            }
-            checkedByApp[row.id] = items
+            let updated = checked
+                ? selection(for: row).selecting(item)
+                : selection(for: row).deselecting(item)
+            checkedByApp[row.id] = updated.checked
+            uncheckedByApp[row.id] = updated.unchecked
         }
     }
 
     private func scan(includingContainers: Bool) {
-        checkedByApp = [:]
+        guard model.pendingPlan == nil, model.removingName == nil else { return }
         model.refresh(includingContainers: includingContainers)
     }
 
-    private func compare(_ left: AppRow, _ right: AppRow) -> Bool {
-        for comparator in sortOrder {
-            if comparator.keyPath == \AppRow.lastOpenedSortValue,
-               (left.lastOpened == nil) != (right.lastOpened == nil) {
-                return left.lastOpened != nil
+
+}
+
+private struct AppStatusChip: Identifiable {
+    let title: String
+    let systemImage: String
+    let explanation: String
+    var action: (() -> Void)?
+    var id: String { title }
+}
+
+private struct StatusChip: View {
+    let chip: AppStatusChip
+
+    var body: some View {
+        if let action = chip.action {
+            Button(action: action) {
+                label
             }
-            if comparator.keyPath == \AppRow.totalSortValue,
-               (left.footprint == nil) != (right.footprint == nil) {
-                return left.footprint != nil
-            }
-            let order = comparator.compare(left, right)
-            if order != .orderedSame { return order == .orderedAscending }
+            .buttonStyle(.plain)
+        } else {
+            label
         }
-        let nameOrder = left.name.localizedStandardCompare(right.name)
-        return nameOrder == .orderedSame ? left.id < right.id : nameOrder == .orderedAscending
+    }
+
+    private var label: some View {
+        Label(chip.title, systemImage: chip.systemImage)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(.quaternary.opacity(0.6), in: Capsule())
+            .help(chip.explanation)
     }
 }
 
@@ -386,7 +701,7 @@ private struct AppIcon: View {
     let size: CGFloat
 
     var body: some View {
-        Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+        Image(nsImage: IconCache.icon(for: url))
             .resizable()
             .aspectRatio(contentMode: .fit)
             .frame(width: size, height: size)
