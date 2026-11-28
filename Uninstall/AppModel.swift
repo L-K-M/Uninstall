@@ -9,7 +9,11 @@ import Observation
 /// visible row.
 @MainActor
 enum IconCache {
-    private static let storage = NSCache<NSURL, NSImage>()
+    private static let storage: NSCache<NSURL, NSImage> = {
+        let cache = NSCache<NSURL, NSImage>()
+        cache.countLimit = 512
+        return cache
+    }()
 
     static func icon(for url: URL) -> NSImage {
         let key = url as NSURL
@@ -49,8 +53,10 @@ final class AppRow: Identifiable {
     var name: String { app.name }
 
     var lastOpened: Date? {
-        guard let observedLaunch else { return app.lastOpened }
-        return max(observedLaunch, app.lastOpened ?? .distantPast)
+        let creation = Date(timeIntervalSince1970: Double(app.identity.createdSeconds))
+        let spotlight = app.lastOpened.flatMap { $0 >= creation ? $0 : nil }
+        guard let observedLaunch else { return spotlight }
+        return max(observedLaunch, spotlight ?? .distantPast)
     }
 
     var lastOpenedSortValue: Date { lastOpened ?? .distantPast }
@@ -68,6 +74,10 @@ final class AppModel {
     private(set) var rows: [AppRow] = []
     private(set) var isScanning = false
     private(set) var completedScans = 0
+    private(set) var incompleteLocations: [URL] = []
+    private(set) var hasCompleteDiscovery = false
+    private(set) var frozenRowRanks: [String: Int]?
+    var sortOrder = [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)]
     private(set) var removingName: String?
     private(set) var runningPaths: Set<String> = []
     private(set) var status: String?
@@ -77,11 +87,38 @@ final class AppModel {
 
     @ObservationIgnored private let scanner = AppScanner.standard
     @ObservationIgnored private var scanTask: Task<Void, Never>?
+    @ObservationIgnored private var scanGeneration = UUID()
     @ObservationIgnored private var didStart = false
     @ObservationIgnored private var includeContainers = false
     @ObservationIgnored private var observedLaunches = UserDefaults.standard.object(forKey: "observedLaunches") as? [String: Double] ?? [:]
 
     var selectedRow: AppRow? { rows.first { $0.id == selection } }
+
+    var orderedRows: [AppRow] {
+        let ranks = frozenRowRanks
+        return rows.sorted { left, right in
+            if let ranks {
+                let leftRank = ranks[left.id] ?? Int.max
+                let rightRank = ranks[right.id] ?? Int.max
+                if leftRank != rightRank { return leftRank < rightRank }
+            } else {
+                for comparator in sortOrder {
+                    if comparator.keyPath == \AppRow.lastOpenedSortValue,
+                       (left.lastOpened == nil) != (right.lastOpened == nil) {
+                        return left.lastOpened != nil
+                    }
+                    if comparator.keyPath == \AppRow.totalSortValue,
+                       (left.footprint == nil) != (right.footprint == nil) {
+                        return left.footprint != nil
+                    }
+                    let order = comparator.compare(left, right)
+                    if order != .orderedSame { return order == .orderedAscending }
+                }
+            }
+            let nameOrder = left.name.localizedStandardCompare(right.name)
+            return nameOrder == .orderedSame ? left.id < right.id : nameOrder == .orderedAscending
+        }
+    }
 
     func start() {
         guard !didStart else { return }
@@ -94,20 +131,29 @@ final class AppModel {
         guard removingName == nil, pendingPlan == nil else { return }
         if let includingContainers { includeContainers = includingContainers }
         scanTask?.cancel()
+        let generation = UUID()
+        scanGeneration = generation
+        frozenRowRanks = Dictionary(uniqueKeysWithValues: orderedRows.enumerated().map { ($0.element.id, $0.offset) })
         isScanning = true
         completedScans = 0
         status = nil
         refreshRunningApps()
         let scanner = scanner
         let includeContainers = includeContainers
-        let selectedID = selection
+        IconCache.clear()
 
         scanTask = Task {
-            let apps = await withTaskGroup(of: [InstalledApp].self) { group in
-                group.addTask { scanner.discover() }
-                return await group.next() ?? []
+            defer {
+                if scanGeneration == generation {
+                    isScanning = false
+                    frozenRowRanks = nil
+                }
             }
-            guard !Task.isCancelled else { return }
+            let discovery = await ScanCoordinator.discover(scanner)
+            guard !Task.isCancelled, scanGeneration == generation else { return }
+            let apps = discovery.apps
+            incompleteLocations = discovery.incompleteLocations
+            hasCompleteDiscovery = incompleteLocations.isEmpty
 
             let counts = apps.reduce(into: [String: Int]()) { counts, app in
                 if let identifier = app.bundleIdentifier {
@@ -119,62 +165,30 @@ final class AppModel {
                 return AppRow(app: app, observedLaunch: observedLaunch(for: app), hasOtherInstallations: copies > 1)
             }
             refreshRunningApps()
+            if hasCompleteDiscovery { pruneObservedLaunches() }
             if !rows.contains(where: { $0.id == selection }) {
                 selection = nil
             }
 
-            // Measure the app the user is looking at first, then the rest in discovery
-            // order. Discovery order alone can leave a selected app waiting behind
-            // dozens of large bundles.
-            let order = apps.indices.sorted { lhs, rhs in
-                let lhsPriority = apps[lhs].id == selectedID ? 0 : 1
-                let rhsPriority = apps[rhs].id == selectedID ? 0 : 1
-                return lhsPriority == rhsPriority ? lhs < rhs : lhsPriority < rhsPriority
+            let order = ScanCoordinator.measurementOrder(count: apps.count,
+                                                        preferring: apps.firstIndex { $0.id == selection })
+            await ScanCoordinator.measure(scanner, apps: apps, order: order, includingContainers: includeContainers) {
+                updates in
+                guard scanGeneration == generation else { return }
+                for (index, footprint) in updates {
+                    rows[index].footprint = footprint
+                }
+                completedScans += updates.count
             }
-            var cursor = order.makeIterator()
-
-            await withTaskGroup(of: (Int, AppFootprint).self) { group in
-                for _ in 0..<min(3, apps.count) {
-                    if let index = cursor.next() {
-                        let app = apps[index]
-                        group.addTask { (index, scanner.measure(app, includingContainers: includeContainers)) }
-                    }
-                }
-
-                // Coalesce completions. A scan of ~90 apps produces ~30 results, and
-                // writing each one straight through invalidates the table that often.
-                var pending: [(Int, AppFootprint)] = []
-                var lastFlush = ContinuousClock.now
-                let flush: () -> Void = { [self] in
-                    guard !pending.isEmpty else { return }
-                    for (index, footprint) in pending {
-                        self.rows[index].footprint = footprint
-                    }
-                    pending.removeAll(keepingCapacity: true)
-                    lastFlush = ContinuousClock.now
-                }
-
-                for await (index, footprint) in group {
-                    guard !Task.isCancelled else {
-                        group.cancelAll()
-                        return
-                    }
-                    pending.append((index, footprint))
-                    completedScans += 1
-                    if ContinuousClock.now - lastFlush >= .milliseconds(50) {
-                        flush()
-                    }
-                    if let index = cursor.next() {
-                        let app = apps[index]
-                        group.addTask { (index, scanner.measure(app, includingContainers: includeContainers)) }
-                    }
-                }
-                flush()
-            }
-
-            guard !Task.isCancelled else { return }
-            isScanning = false
         }
+    }
+
+    private func pruneObservedLaunches() {
+        let installed = Set(rows.map(\.id)).union(runningPaths)
+        let pruned = observedLaunches.filter { installed.contains($0.key) }
+        guard pruned.count != observedLaunches.count else { return }
+        observedLaunches = pruned
+        UserDefaults.standard.set(pruned, forKey: "observedLaunches")
     }
 
     func refreshRunningApps() {
@@ -214,8 +228,10 @@ final class AppModel {
     }
 
     func prepareRemoval(for row: AppRow, relatedIDs: Set<String>) {
-        guard !row.app.isProtected, removingName == nil, !isRunning(row.app) else { return }
-        let related = row.hasOtherInstallations ? [] : (row.footprint?.relatedItems ?? []).filter {
+        guard !row.app.isProtected, removingName == nil, pendingPlan == nil,
+              !isRunning(row.app), rows.contains(where: { $0.id == row.id && $0.app.identity == row.app.identity })
+        else { return }
+        let related = row.hasOtherInstallations || !hasCompleteDiscovery ? [] : (row.footprint?.relatedItems ?? []).filter {
             relatedIDs.contains($0.id) && $0.canRemove
         }
         pendingPlan = RemovalPlan(app: row.app, relatedItems: related)
@@ -224,11 +240,17 @@ final class AppModel {
     func confirmRemoval(_ plan: RemovalPlan) {
         guard pendingPlan?.id == plan.id, removingName == nil else { return }
         pendingPlan = nil
+        if !plan.relatedItems.isEmpty, !hasCompleteDiscovery {
+            notice = RemovalNotice(title: "App discovery is incomplete",
+                                   message: "Scan all app locations again before removing related files.")
+            return
+        }
 
         let app = plan.app
         let activeApps = NSWorkspace.shared.runningApplications
         let isInUse = activeApps.contains { active in
-            if active.bundleURL?.resolvingSymlinksInPath().path == app.id { return true }
+            if let path = active.bundleURL?.resolvingSymlinksInPath().path,
+               path == app.id || path.hasPrefix(app.id + "/") { return true }
             guard let identifier = app.bundleIdentifier else { return false }
             return active.bundleIdentifier?.caseInsensitiveCompare(identifier) == .orderedSame
                 && (active.bundleURL == nil || !plan.relatedItems.isEmpty)
@@ -242,8 +264,10 @@ final class AppModel {
 
         removingName = app.name
         status = nil
+        scanGeneration = UUID()
         scanTask?.cancel()
         isScanning = false
+        frozenRowRanks = nil
 
         Task {
             let result = await withTaskGroup(of: RemovalResult.self) { group in
@@ -275,6 +299,50 @@ final class AppModel {
         guard let url = row.app.vendorUninstaller else { return }
         if !NSWorkspace.shared.open(url) {
             notice = RemovalNotice(title: "Couldn’t open the uninstaller", message: url.path)
+        }
+    }
+}
+
+enum ScanCoordinator {
+    static func discover(_ scanner: AppScanner) async -> AppDiscovery {
+        let work = Task.detached(priority: .userInitiated) { scanner.discoverWithDiagnostics() }
+        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+    }
+
+    static func measurementOrder(count: Int, preferring index: Int?) -> [Int] {
+        guard let index, (0..<count).contains(index) else { return Array(0..<count) }
+        return [index] + (0..<count).filter { $0 != index }
+    }
+
+    static func measure(
+        _ scanner: AppScanner,
+        apps: [InstalledApp],
+        order: [Int],
+        includingContainers: Bool,
+        publish: @MainActor @Sendable ([(Int, AppFootprint)]) -> Void
+    ) async {
+        await withTaskGroup(of: (Int, AppFootprint).self) { group in
+            var remaining = order.makeIterator()
+            func enqueueNext() {
+                guard let index = remaining.next() else { return }
+                let app = apps[index]
+                group.addTask { (index, scanner.measure(app, includingContainers: includingContainers)) }
+            }
+            for _ in 0..<min(3, order.count) { enqueueNext() }
+
+            var pending: [(Int, AppFootprint)] = []
+            var lastFlush = ContinuousClock.now
+            for await result in group {
+                guard !Task.isCancelled else { return }
+                enqueueNext()
+                pending.append(result)
+                if pending.count >= 8 || ContinuousClock.now - lastFlush >= .milliseconds(50) {
+                    await publish(pending)
+                    pending.removeAll(keepingCapacity: true)
+                    lastFlush = ContinuousClock.now
+                }
+            }
+            if !pending.isEmpty, !Task.isCancelled { await publish(pending) }
         }
     }
 }

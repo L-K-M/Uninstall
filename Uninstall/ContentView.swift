@@ -18,10 +18,6 @@ private func displayedPath(_ url: URL) -> String {
 struct ContentView: View {
     @State private var model = AppModel()
     @State private var search = ""
-    @State private var sortOrder = [
-        KeyPathComparator(\AppRow.totalSortValue, order: .reverse),
-        KeyPathComparator(\AppRow.name)
-    ]
     // Explicit per-item decisions, kept across rescans. An item that has never been
     // decided falls back to its category default, so related files discovered by a
     // later scan are selected the same way as the ones found the first time.
@@ -30,23 +26,15 @@ struct ContentView: View {
 
     private var visibleRows: [AppRow] {
         let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matching = model.rows.filter {
+        return model.orderedRows.filter {
             term.isEmpty || $0.name.localizedStandardContains(term)
                 || $0.app.bundleIdentifier?.localizedStandardContains(term) == true
                 || $0.app.url.path.localizedStandardContains(term)
         }
-        // While measuring, hold a calm alphabetical order instead of letting rows jump
-        // around as their sizes arrive; the chosen sort is applied once the scan ends.
-        if model.isScanning {
-            return matching.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        }
-        return matching.sorted(by: compare)
     }
 
-    /// The sort the table applies. Empty while scanning so the table keeps the
-    /// provisional alphabetical order above instead of re-sorting on every result.
     private var tableSortOrder: Binding<[KeyPathComparator<AppRow>]> {
-        Binding(get: { model.isScanning ? [] : sortOrder }, set: { sortOrder = $0 })
+        Binding(get: { model.frozenRowRanks == nil ? model.sortOrder : [] }, set: { model.sortOrder = $0 })
     }
 
     var body: some View {
@@ -85,11 +73,11 @@ struct ContentView: View {
 
             ToolbarItem(placement: .automatic) {
                 Menu {
-                    Button("Largest First") { sortOrder = [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)] }
-                    Button("Smallest First") { sortOrder = [KeyPathComparator(\AppRow.totalSortValue)] }
-                    Button("Recently Opened") { sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue, order: .reverse)] }
-                    Button("Least Recently Opened") { sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue)] }
-                    Button("Name") { sortOrder = [KeyPathComparator(\AppRow.name)] }
+                    Button("Largest First") { model.sortOrder = [KeyPathComparator(\AppRow.totalSortValue, order: .reverse)] }
+                    Button("Smallest First") { model.sortOrder = [KeyPathComparator(\AppRow.totalSortValue)] }
+                    Button("Recently Opened") { model.sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue, order: .reverse)] }
+                    Button("Least Recently Opened") { model.sortOrder = [KeyPathComparator(\AppRow.lastOpenedSortValue)] }
+                    Button("Name") { model.sortOrder = [KeyPathComparator(\AppRow.name)] }
                 } label: {
                     Label("Sort Apps", systemImage: "arrow.up.arrow.down")
                 }
@@ -113,10 +101,6 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshRunningApps()
-        }
-        .onChange(of: search) {
-            // Keep the selection even when the filter hides it: the detail pane still
-            // describes a real app, and clearing it loses the user's place.
         }
         .sheet(item: $model.pendingPlan) { plan in
             RemovalReview(plan: plan, cancel: { model.pendingPlan = nil },
@@ -170,6 +154,9 @@ struct ContentView: View {
                     ProgressView("Finding installed apps…")
                 } else if !search.isEmpty {
                     ContentUnavailableView.search(text: search)
+                } else if !model.incompleteLocations.isEmpty {
+                    ContentUnavailableView("Scan Incomplete", systemImage: "exclamationmark.triangle",
+                                           description: Text("Some app locations couldn’t be scanned."))
                 } else {
                     ContentUnavailableView("No Apps Found", systemImage: "macwindow")
                 }
@@ -272,6 +259,13 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             Divider()
             Text("Related Files").font(.headline)
+            if !model.incompleteLocations.isEmpty {
+                Text("Some app locations couldn’t be scanned. Related files may be shared with another copy.")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(model.incompleteLocations, id: \.self) { url in
+                    Text(displayedPath(url)).font(.caption).textSelection(.enabled)
+                }
+            }
             if row.hasOtherInstallations {
                 Text("Another installed copy uses the same bundle ID. Its related files are shared.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -286,7 +280,7 @@ struct ContentView: View {
                     HStack {
                         Toggle(item.category.rawValue, isOn: binding(for: item, in: row))
                             .toggleStyle(.checkbox)
-                            .disabled(!item.canRemove || row.hasOtherInstallations || row.app.isProtected
+                            .disabled(!item.canRemove || row.hasOtherInstallations || !model.hasCompleteDiscovery || row.app.isProtected
                                       || model.removingName != nil)
                         Spacer()
                         Text(item.needsContainerScan ? "Scan needed" : diskSize(item.usage)).monospacedDigit()
@@ -328,7 +322,7 @@ struct ContentView: View {
                     Button("Remove App Only") { model.prepareRemoval(for: row, relatedIDs: []) }
                         .disabled(disabled)
                     Button("Remove App and Selected Files") { model.prepareRemoval(for: row, relatedIDs: selected) }
-                        .disabled(disabled || selected.isEmpty || row.hasOtherInstallations)
+                        .disabled(disabled || selected.isEmpty || row.hasOtherInstallations || !model.hasCompleteDiscovery)
                 } label: {
                     Label("Remove…", systemImage: "trash")
                 }
@@ -355,7 +349,7 @@ struct ContentView: View {
 
     private func binding(for item: RelatedItem, in row: AppRow) -> Binding<Bool> {
         Binding {
-            !row.hasOtherInstallations && !row.app.isProtected && checkedFiles(for: row).contains(item.id)
+            !row.hasOtherInstallations && model.hasCompleteDiscovery && !row.app.isProtected && checkedFiles(for: row).contains(item.id)
         } set: { checked in
             var checkedSet = checkedByApp[row.id] ?? []
             var uncheckedSet = uncheckedByApp[row.id] ?? []
@@ -375,22 +369,7 @@ struct ContentView: View {
         model.refresh(includingContainers: includingContainers)
     }
 
-    private func compare(_ left: AppRow, _ right: AppRow) -> Bool {
-        for comparator in sortOrder {
-            if comparator.keyPath == \AppRow.lastOpenedSortValue,
-               (left.lastOpened == nil) != (right.lastOpened == nil) {
-                return left.lastOpened != nil
-            }
-            if comparator.keyPath == \AppRow.totalSortValue,
-               (left.footprint == nil) != (right.footprint == nil) {
-                return left.footprint != nil
-            }
-            let order = comparator.compare(left, right)
-            if order != .orderedSame { return order == .orderedAscending }
-        }
-        let nameOrder = left.name.localizedStandardCompare(right.name)
-        return nameOrder == .orderedSame ? left.id < right.id : nameOrder == .orderedAscending
-    }
+
 }
 
 private struct AppIcon: View {
