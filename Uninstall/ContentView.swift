@@ -891,62 +891,44 @@ private struct AppResearchPanel: View {
 
     private enum Phase {
         case ready
-        case loading
-        case found(AppResearch.Profile)
-        case noMatch
-        case failed
-    }
-
-    private enum AIPhase {
-        case ready
-        case loading
-        case found(AIAppResearch.Summary, AIResearchProvider)
+        case lookingUp
+        case summarizing(AIResearchProvider)
+        case result(AppResearch.Identification)
         case needsKey(String)
         case failed(String)
-        case cancelled
     }
 
-    private struct AIRequest: Equatable {
+    private struct Request: Equatable {
+        enum Start: Equatable {
+            case catalog
+            case summary
+        }
+
         let id = UUID()
-        let provider: AIResearchProvider
+        let start: Start
     }
 
     @AppStorage(AIResearchProvider.preferenceKey) private var aiProvider: AIResearchProvider = .openAI
     @State private var phase: Phase = .ready
-    @State private var request: UUID?
-    @State private var aiPhase: AIPhase = .ready
-    @State private var aiRequest: AIRequest?
+    @State private var request: Request?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if case .ready = phase, case .ready = aiPhase {
-                Text("Online research uses this app’s name and bundle ID when available.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
             switch phase {
             case .ready:
-                if app.bundleIdentifier == nil {
-                    Text("Catalog lookup needs a bundle ID.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Button(action: startLookup) {
-                        Label("Look Up Online", systemImage: "magnifyingglass")
-                    }
-                    .help("Look up this app with Apple and Homebrew")
+                Button {
+                    start(.catalog)
+                } label: {
+                    Label("What is this?", systemImage: "questionmark.circle")
                 }
-            case .loading:
-                HStack {
-                    ProgressView("Looking up the app…").controlSize(.small)
-                    Spacer()
-                    Button("Cancel") {
-                        request = nil
-                        phase = .ready
-                    }
-                }
-            case .found(let profile):
+                Text("Uses this app’s name and bundle ID. If Apple and Homebrew can’t identify it, Uninstall can ask \(aiProvider.name) to search the web.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case .lookingUp:
+                progress("Looking up the app…")
+            case .summarizing:
+                progress("Searching and summarizing…")
+            case .result(.catalog(let profile)):
                 Text(verbatim: profile.title).font(.subheadline.weight(.semibold))
                 if let publisher = profile.publisher {
                     Text(verbatim: publisher).font(.caption).foregroundStyle(.secondary)
@@ -956,126 +938,94 @@ private struct AppResearchPanel: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                 Link("View on \(profile.sourceName)", destination: profile.sourceURL)
-            case .noMatch:
-                Text("No matching description was found in the Mac App Store or Homebrew.")
-                    .foregroundStyle(.secondary)
-            case .failed:
-                Text("The lookup couldn’t finish. Check your connection and try again.")
-                    .foregroundStyle(.secondary)
-                Button("Try Again", action: startLookup)
+            case .result(.summary(let summary, let provider)):
+                Text("AI Summary · \(provider.name)").font(.subheadline.weight(.semibold))
+                Text(summary.linkedExplanation)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .needsKey(let message):
+                Text(verbatim: message).foregroundStyle(.secondary)
+                SettingsLink { Text("Open Settings") }
+            case .failed(let message):
+                Text(verbatim: message).foregroundStyle(.secondary)
+                Button("Try Again") { start(.catalog) }
             }
-            aiResult
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: request) {
             guard let request else { return }
-            await lookUp(request)
-        }
-        .task(id: aiRequest) {
-            guard let aiRequest else { return }
-            await summarize(aiRequest)
+            await research(request)
         }
         .onReceive(NotificationCenter.default.publisher(for: .uninstallAIKeySaved)) { notification in
-            if notification.object as? String == aiProvider.rawValue, case .needsKey = aiPhase {
-                startAI()
+            if notification.object as? String == aiProvider.rawValue, case .needsKey = phase {
+                start(.summary)
             }
         }
         .onChange(of: aiProvider) {
-            if case .ready = aiPhase { return }
-            aiRequest = nil
-            if case .needsKey = aiPhase {
-                startAI()
-            } else {
-                aiPhase = .cancelled
+            switch phase {
+            case .needsKey: start(.summary)
+            case .summarizing: reset()
+            default: break
             }
         }
-        .onDisappear {
-            request = nil
-            phase = .ready
-            aiRequest = nil
-            aiPhase = .ready
+        .onDisappear(perform: reset)
+    }
+
+    private func progress(_ label: String) -> some View {
+        HStack {
+            ProgressView(label).controlSize(.small)
+            Spacer()
+            Button("Cancel", action: reset)
         }
     }
 
-    @ViewBuilder
-    private var aiResult: some View {
-        switch aiPhase {
-        case .ready, .cancelled:
-            Button(action: startAI) {
-                Label("Summarize with AI", systemImage: "sparkles")
-            }
-            .help("Search the web with \(aiProvider.name) using this app’s name and bundle ID")
-        case .loading:
-            HStack {
-                ProgressView("Searching and summarizing…").controlSize(.small)
-                Spacer()
-                Button("Cancel") {
-                    aiRequest = nil
-                    aiPhase = .cancelled
+    private func start(_ start: Request.Start) {
+        phase = start == .catalog ? .lookingUp : .summarizing(aiProvider)
+        request = Request(start: start)
+    }
+
+    private func reset() {
+        request = nil
+        phase = .ready
+    }
+
+    private func research(_ current: Request) async {
+        do {
+            let result: AppResearch.Identification
+            switch current.start {
+            case .catalog:
+                result = try await AppResearch.identify(app) {
+                    try await summarize(current)
                 }
-                .accessibilityLabel("Cancel AI Summary")
+            case .summary:
+                let (summary, provider) = try await summarize(current)
+                result = .summary(summary, provider)
             }
-        case .found(let summary, let provider):
-            Text("AI Summary · \(provider.name)").font(.subheadline.weight(.semibold))
-            Text(summary.linkedExplanation)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        case .needsKey(let message):
-            Text(verbatim: message).foregroundStyle(.secondary)
-            SettingsLink { Text("Open Settings") }
-        case .failed(let message):
-            Text(verbatim: message).foregroundStyle(.secondary)
-            Button("Try Again", action: startAI)
-                .accessibilityLabel("Retry AI Summary")
-        }
-    }
-
-    private func startLookup() {
-        phase = .loading
-        request = UUID()
-    }
-
-    private func lookUp(_ requestID: UUID) async {
-        do {
-            let profile = try await AppResearch.lookup(app)
-            guard !Task.isCancelled, request == requestID else { return }
-            phase = profile.map(Phase.found) ?? .noMatch
-            if profile == nil, case .ready = aiPhase { startAI() }
+            guard !Task.isCancelled, request == current else { return }
+            phase = .result(result)
+        } catch is CancellationError {
+            if request == current { reset() }
         } catch {
-            guard !Task.isCancelled, request == requestID else { return }
-            phase = .failed
-        }
-    }
-
-    private func startAI() {
-        aiPhase = .loading
-        aiRequest = AIRequest(provider: aiProvider)
-    }
-
-    private func summarize(_ request: AIRequest) async {
-        guard !Task.isCancelled, aiRequest == request else { return }
-        let apiKey: String?
-        do {
-            apiKey = try AIResearchKeychain.load(for: request.provider)
-        } catch {
-            guard !Task.isCancelled, aiRequest == request else { return }
-            aiPhase = .failed(error.localizedDescription)
-            return
-        }
-
-        do {
-            let summary = try await AIAppResearch.summarize(app, provider: request.provider, apiKey: apiKey)
-            guard !Task.isCancelled, aiRequest == request else { return }
-            aiPhase = .found(summary, request.provider)
-        } catch {
-            guard !Task.isCancelled, aiRequest == request else { return }
-            let failure = error as? AIAppResearch.Failure ?? .unavailable
-            let message = failure.message(for: request.provider)
-            switch failure {
-            case .missingKey, .rejectedKey: aiPhase = .needsKey(message)
-            default: aiPhase = .failed(message)
+            guard !Task.isCancelled, request == current else { return }
+            if let failure = error as? AIAppResearch.Failure, case .summarizing(let provider) = phase {
+                let message = failure.message(for: provider)
+                switch failure {
+                case .missingKey, .rejectedKey: phase = .needsKey(message)
+                default: phase = .failed(message)
+                }
+            } else {
+                phase = .failed((error as? LocalizedError)?.errorDescription ?? "The lookup couldn’t finish. Try again.")
             }
         }
+    }
+
+    private func summarize(_ current: Request) async throws -> (AIAppResearch.Summary, AIResearchProvider) {
+        guard !Task.isCancelled, request == current else { throw CancellationError() }
+        let provider = aiProvider
+        phase = .summarizing(provider)
+        let key = try AIResearchKeychain.load(for: provider)
+        let summary = try await AIAppResearch.summarize(app, provider: provider, apiKey: key)
+        return (summary, provider)
     }
 }
 

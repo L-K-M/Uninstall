@@ -13,9 +13,9 @@ Open `Uninstall.xcodeproj` in Xcode and run the **Uninstall** scheme on your Mac
 
 ## Research an app
 
-Select an app and choose **Look Up Online** to check Apple and Homebrew for a matching description. **Summarize with AI** searches the web and shows an explanation with clickable source links in the details pane.
+Select an app and choose **What is this?** to see a short description and clickable source links in the details pane. Uninstall checks Apple and Homebrew first. If neither supplies a description, Uninstall asks your selected AI provider to search the web.
 
-Choose **OpenAI** or **Venice** in **Uninstall → Settings** and add an API key for that provider. Each key is stored separately in your macOS Keychain. When a catalog lookup finds no match, Uninstall automatically requests an AI summary from the selected provider. AI requests send the selected app’s name and bundle ID when available, and API usage may be billed to your account.
+Choose **OpenAI** or **Venice** in **Uninstall → Settings** and add an API key for that provider to enable the AI fallback. Each key is stored separately in your macOS Keychain. AI requests send the selected app’s name and bundle ID when available, and API usage may be billed to your account.
 
 ## What it measures
 

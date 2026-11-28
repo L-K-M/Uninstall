@@ -18,7 +18,7 @@ struct AIResearchSettings: View {
                         Text(provider.name).tag(provider)
                     }
                 }
-                Text("Uninstall sends the selected app’s name and bundle ID to \(provider.name) for web search. Saving a key also enables AI summaries when a catalog lookup finds no match. API usage may be billed to your account.")
+                Text("Uninstall sends the selected app’s name and bundle ID to \(provider.name) for web search. Saving a key enables AI summaries when the catalogs can’t supply a description. API usage may be billed to your account.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 SecureField(keyIsSaved ? "Replacement API key" : "\(provider.name) API key", text: $apiKey)
