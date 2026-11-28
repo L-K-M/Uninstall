@@ -54,6 +54,7 @@ struct RemovalBatch: Identifiable {
 struct MovedItem: Sendable {
     let original: URL
     let trash: URL?
+    var recovery: TrashRecoveryRecord?
 }
 
 struct RemovalResult: Sendable {
@@ -146,17 +147,19 @@ enum AppRemoval {
                 continue
             }
 
+            let original = TrashRecovery.capture(item.url, identity: item.identity)
             do {
+                let destination: URL?
                 do {
-                    let destination = try moveToTrash(item.url)
-                    trashed.append(MovedItem(original: item.url, trash: destination))
+                    destination = try moveToTrash(item.url)
                 } catch where item.url == app.url && isPermissionError(error) {
                     guard isUnchanged(item.url, identity: item.identity) else {
                         return RemovalResult(moved: [], problems: [changedMessage(item.url)])
                     }
-                    let destination = try moveWithAuthorization(app)
-                    trashed.append(MovedItem(original: item.url, trash: destination))
+                    destination = try moveWithAuthorization(app)
                 }
+                let recovery = original.flatMap { TrashRecovery.record($0, trash: destination) }
+                trashed.append(MovedItem(original: item.url, trash: destination, recovery: recovery))
                 moved.append(item.url)
             } catch {
                 if (error as NSError).domain == NSCocoaErrorDomain,

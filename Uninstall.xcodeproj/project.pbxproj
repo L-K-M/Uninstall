@@ -10,6 +10,7 @@
 		02E0E92CAECAFF739F0D356A /* UninstallApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 379F339D3CDFEAAADAD71E38 /* UninstallApp.swift */; };
 		A7C2000000000000000000A1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A7C1000000000000000000A1 /* Assets.xcassets */; };
 		0A733029CB4355D77CC66627 /* AppRemoval.swift in Sources */ = {isa = PBXBuildFile; fileRef = 041343E1ACDE47F30DCC22C2 /* AppRemoval.swift */; };
+		D1A97DB1F196491BA8216D42 /* TrashRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A97DB1F196491BA8216D43 /* TrashRecovery.swift */; };
 		0FE847E82BB1A4521BAFE139 /* AdministratorTrash.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC019E86CA33C2E8BD392D08 /* AdministratorTrash.swift */; };
 		4970B19541E828E7F2711B00 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4171FCEA0D1D777BE46F41D /* AppModel.swift */; };
 		5CCC4128F4505216EABA9FBB /* UninstallTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE5C90C6D15D190D560E9A57 /* UninstallTests.swift */; };
@@ -29,6 +30,7 @@
 
 /* Begin PBXFileReference section */
 		041343E1ACDE47F30DCC22C2 /* AppRemoval.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppRemoval.swift; sourceTree = "<group>"; };
+		D1A97DB1F196491BA8216D43 /* TrashRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrashRecovery.swift; sourceTree = "<group>"; };
 		A7C1000000000000000000A1 /* Assets.xcassets */ = {isa = PBXFileReference; explicitFileType = wrapper.assetcatalog; includeInIndex = 0; path = Assets.xcassets; sourceTree = "<group>"; };
 		325484ED983CFBBE4F326A07 /* UninstallTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = UninstallTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		379F339D3CDFEAAADAD71E38 /* UninstallApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UninstallApp.swift; sourceTree = "<group>"; };
@@ -73,6 +75,7 @@
 				FC019E86CA33C2E8BD392D08 /* AdministratorTrash.swift */,
 				A4171FCEA0D1D777BE46F41D /* AppModel.swift */,
 				041343E1ACDE47F30DCC22C2 /* AppRemoval.swift */,
+				D1A97DB1F196491BA8216D43 /* TrashRecovery.swift */,
 				8C72D0733EA128F70B54DD8D /* AppScanner.swift */,
 				FB3E0248A76CC1BDEAEF34CD /* ContentView.swift */,
 				379F339D3CDFEAAADAD71E38 /* UninstallApp.swift */,
@@ -184,6 +187,7 @@
 				0FE847E82BB1A4521BAFE139 /* AdministratorTrash.swift in Sources */,
 				4970B19541E828E7F2711B00 /* AppModel.swift in Sources */,
 				0A733029CB4355D77CC66627 /* AppRemoval.swift in Sources */,
+				D1A97DB1F196491BA8216D42 /* TrashRecovery.swift in Sources */,
 				893123AD4D84273C7C546005 /* AppScanner.swift in Sources */,
 				7B51B10174A0255297119BE6 /* ContentView.swift in Sources */,
 				02E0E92CAECAFF739F0D356A /* UninstallApp.swift in Sources */,

@@ -5,7 +5,7 @@
 
 **Latest release:** v<!-- version -->1.0<!-- /version --> · [Download](https://github.com/L-K-M/Uninstall/releases/latest)
 
-Uninstall is a native macOS app for reviewing installed apps and moving them to the Trash. Sort by total size or last opened, select an app, and choose **Remove App Only** or **Remove App and Selected Files**. The confirmation sheet lists the paths that will be moved. When moving the app bundle requires administrator access, macOS handles authentication.
+Uninstall is a native macOS app for reviewing installed apps and moving them to the Trash. Sort by total size or last opened, then review a single app or select several apps and choose **Review Batch**. The confirmation sheet lists every path selected to move. When moving the app bundle requires administrator access, macOS handles authentication.
 
 ## Run locally
 
@@ -17,9 +17,9 @@ Uninstall scans `/Applications`, `~/Applications`, and `/System/Applications`, i
 
 The size column estimates allocated disk space for the app bundle and related files identified by bundle ID in the current user’s Library. For protected apps, Uninstall measures the app bundle. Choose **Scan Including App Containers** in the scan menu to measure those folders for removable apps. macOS may prompt for access. Inaccessible files are marked as unavailable, and incomplete totals are shown as lower bounds.
 
-Preferences, application support, and containers are optional selections in the removal review. Caches and logs are preselected. Group containers are excluded, and cleanup is disabled for files shared by duplicate installations in the scanned locations. Some apps use custom locations that a bundle-ID scan cannot identify. Uninstall shows a vendor uninstaller when it finds a matching one next to the app.
+Complete cache and log measurements are preselected. Other locations, including preferences, application support, containers, launch agents, preference panes, plug-ins, Quick Look generators, and diagnostics, are opt-in. Uninstall excludes group containers and disables related-file removal when discovery is incomplete or another scanned copy shares the bundle ID. Copies elsewhere may share those files too. Uninstall shows a vendor uninstaller when it finds a matching one alongside or inside the app.
 
-Files moved to Trash can be restored from there. Their disk space becomes available after the Trash is emptied.
+Use **Removal History** to put back items whose Trash location and file identity could be verified. Existing files at the original path are left in place. You can also use Finder to inspect the Trash. Disk space remains in use until the Trash is emptied, and the amount recovered can differ from the estimate.
 
 ## License
 

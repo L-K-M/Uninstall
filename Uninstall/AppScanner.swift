@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import CoreServices
 
-struct FileIdentity: Equatable, Sendable {
+struct FileIdentity: Codable, Equatable, Sendable {
     let device: dev_t
     let inode: ino_t
     let createdSeconds: Int

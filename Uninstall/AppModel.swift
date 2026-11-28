@@ -233,6 +233,9 @@ final class AppModel {
     private(set) var removingName: String?
     private(set) var runningPaths: Set<String> = []
     private(set) var status: String?
+    private(set) var restoring = false
+    private(set) var recoveryRecords = RecoveryHistory.load()
+    var recoveryNotice: RemovalNotice?
     var selection: String?
     var pendingPlan: RemovalPlan?
     var pendingBatch: RemovalBatch?
@@ -298,7 +301,7 @@ final class AppModel {
     }
 
     func refresh(includingContainers: Bool? = nil, preservingStatus: Bool = false) {
-        guard removingName == nil, pendingPlan == nil, pendingBatch == nil else { return }
+        guard removingName == nil, !restoring, pendingPlan == nil, pendingBatch == nil else { return }
         if let includingContainers { includeContainers = includingContainers }
         scanTask?.cancel()
         let generation = UUID()
@@ -398,14 +401,14 @@ final class AppModel {
     }
 
     func prepareRemoval(for row: AppRow, relatedIDs: Set<String>) {
-        guard removingName == nil, pendingPlan == nil, pendingBatch == nil,
+        guard removingName == nil, !restoring, pendingPlan == nil, pendingBatch == nil,
               let plan = makePlan(for: row, relatedIDs: relatedIDs) else { return }
         receipt = nil
         pendingPlan = plan
     }
 
     func prepareBatch(relatedIDs: (AppRow) -> Set<String>) {
-        guard removingName == nil, pendingPlan == nil, pendingBatch == nil else { return }
+        guard removingName == nil, !restoring, pendingPlan == nil, pendingBatch == nil else { return }
         let selected = orderedRows.filter { batchSelection.contains($0.id) }
         guard selected.count > 1 else { return }
         var plans: [RemovalPlan] = []
@@ -492,6 +495,11 @@ final class AppModel {
         Task {
             let batchResult = await AppRemoval.runBatch(plans, isInUse: isInUse)
             let results = batchResult.attempted
+            let records = results.flatMap { $0.1.trashed.compactMap(\.recovery) }
+            if !records.isEmpty {
+                recoveryRecords = Array((records.reversed() + recoveryRecords).prefix(100))
+                RecoveryHistory.save(recoveryRecords)
+            }
             let stopped = batchResult.wasCancelled
             var problems = batchResult.problems
             removingName = nil
@@ -516,6 +524,49 @@ final class AppModel {
                                        message: problems.joined(separator: "\n\n"))
             } else if stopped {
                 status = "Removal canceled."
+            }
+            refresh(preservingStatus: true)
+        }
+    }
+
+    func putBack(_ selected: Set<UUID>) {
+        guard !restoring, removingName == nil, pendingPlan == nil, pendingBatch == nil else { return }
+        let records = recoveryRecords.filter { selected.contains($0.id) }
+        guard !records.isEmpty else { return }
+        restoring = true
+        scanGeneration = UUID()
+        scanTask?.cancel()
+        isScanning = false
+        frozenRowRanks = nil
+
+        Task {
+            let (restored, failures) = await Task.detached {
+                var restored: Set<UUID> = []
+                var failures: [String] = []
+                for record in records {
+                    do {
+                        try TrashRecovery.putBack(record)
+                        restored.insert(record.id)
+                    } catch {
+                        failures.append("\(record.original.path)\n\(error.localizedDescription)")
+                    }
+                }
+                return (restored, failures)
+            }.value
+
+            restoring = false
+            if !restored.isEmpty {
+                recoveryRecords.removeAll { restored.contains($0.id) }
+                RecoveryHistory.save(recoveryRecords)
+                receipt = nil
+            }
+            let count = restored.count
+            let title = count == 1 ? "Put 1 item back" : "Put \(count) items back"
+            if failures.isEmpty {
+                status = title
+            } else {
+                recoveryNotice = RemovalNotice(title: count == 0 ? "Couldn’t put the selected items back" : title,
+                                               message: failures.joined(separator: "\n\n"))
             }
             refresh(preservingStatus: true)
         }
@@ -642,6 +693,24 @@ enum ScanCoordinator {
                 }
             }
             if !pending.isEmpty, !Task.isCancelled { await publish(pending) }
+        }
+    }
+}
+
+
+private enum RecoveryHistory {
+    static let key = "uninstall.verifiedTrashHistory"
+
+    static func load() -> [TrashRecoveryRecord] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let records = try? JSONDecoder().decode([TrashRecoveryRecord].self, from: data)
+        else { return [] }
+        return Array(records.prefix(100))
+    }
+
+    static func save(_ records: [TrashRecoveryRecord]) {
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: key)
         }
     }
 }

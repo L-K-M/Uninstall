@@ -23,6 +23,7 @@ struct ContentView: View {
     @State private var checkedByApp: [String: Set<String>] = [:]
     @State private var uncheckedByApp: [String: Set<String>] = [:]
     @State private var partialApprovalsByApp: [String: Set<String>] = [:]
+    @State private var showingHistory = false
 
     @FocusState private var searchFocused: Bool
     @State private var filter: AppFilter = .all
@@ -133,6 +134,11 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .uninstallScanIncludingContainers)) { _ in
             scan(includingContainers: true)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .uninstallShowHistory)) { _ in
+            if model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil {
+                showingHistory = true
+            }
+        }
         .onExitCommand {
             // Escape clears an active search before it does anything else.
             if !search.isEmpty {
@@ -149,6 +155,9 @@ struct ContentView: View {
             BatchRemovalReview(batch: batch,
                                cancel: { model.pendingBatch = nil },
                                confirm: { model.confirmBatch(batch) })
+        }
+        .sheet(isPresented: $showingHistory) {
+            TrashHistoryView(model: model)
         }
         .alert(item: $model.notice) { notice in
             Alert(title: Text(notice.title), message: Text(notice.message), dismissButton: .default(Text("OK")))
@@ -379,6 +388,10 @@ struct ContentView: View {
                 HStack(spacing: 8) {
                     Button("Open Trash") { model.openTrash() }
                         .controlSize(.small)
+                    if !model.recoveryRecords.isEmpty {
+                        Button("Put Back…") { showingHistory = true }
+                            .controlSize(.small)
+                    }
                     Button("Reveal in Finder") {
                         if let trashURL = receipt.trashURL {
                             model.reveal(trashURL)
@@ -929,5 +942,66 @@ private struct BatchRemovalReview: View {
         }
         .padding(22)
         .frame(width: 560)
+    }
+}
+
+
+private struct TrashHistoryView: View {
+    @Bindable var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: Set<UUID> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Removal History").font(.title2.weight(.semibold))
+            Text("Select items to put back at their original paths. If an item changed or a path is occupied, it stays in the Trash.")
+                .foregroundStyle(.secondary)
+            if model.recoveryRecords.isEmpty {
+                ContentUnavailableView("No Items Recorded", systemImage: "trash")
+                    .frame(minHeight: 130)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(model.recoveryRecords) { record in
+                            Toggle(isOn: selection(for: record)) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(displayedPath(record.original)).textSelection(.enabled)
+                                    Text(record.movedAt, format: .dateTime.month().day().hour().minute())
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                            .disabled(model.restoring)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minHeight: 100, idealHeight: 240, maxHeight: 340)
+            }
+            HStack {
+                if model.restoring { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.restoring)
+                Button("Put Back") { model.putBack(selected) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selected.isEmpty || model.restoring)
+            }
+        }
+        .padding(22)
+        .frame(width: 555)
+        .interactiveDismissDisabled(model.restoring)
+        .onChange(of: model.recoveryRecords.map(\.id)) { _, ids in
+            selected.formIntersection(ids)
+        }
+        .alert(item: $model.recoveryNotice) { notice in
+            Alert(title: Text(notice.title), message: Text(notice.message), dismissButton: .default(Text("OK")))
+        }
+    }
+
+    private func selection(for record: TrashRecoveryRecord) -> Binding<Bool> {
+        Binding(get: { selected.contains(record.id) }, set: { value in
+            if value { selected.insert(record.id) }
+            else { selected.remove(record.id) }
+        })
     }
 }
