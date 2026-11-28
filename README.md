@@ -11,6 +11,10 @@ Uninstall is a native macOS app for reviewing installed apps and moving them to 
 
 Open `Uninstall.xcodeproj` in Xcode and run the **Uninstall** scheme on your Mac, or build it with `scripts/build.sh`. Requires macOS 14 or later. Run the scheme’s tests with **Product → Test**. `scripts/release.sh` cuts a version tag whose CI build publishes the unsigned macOS zip and DMG.
 
+## Research an app
+
+Select an app and choose **Research App…** to look up its name and bundle ID with Apple and Homebrew. Uninstall starts the lookup when you choose **Look Up Online**. A matching listing shows a short description and a link to its source.
+
 ## What it measures
 
 Uninstall scans `/Applications`, `~/Applications`, and `/System/Applications`, including apps in subfolders. It uses Spotlight’s last-used date and locally stores launch dates for installed apps it sees running. Apps with neither date show **Unknown**. Choose **Hide Used in Last 6 Months** from the app filter to hide recent and currently running apps. Apps with an unknown last-opened date stay visible unless they are running.

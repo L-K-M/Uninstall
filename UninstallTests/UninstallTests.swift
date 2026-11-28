@@ -598,6 +598,97 @@ final class UninstallTests: XCTestCase {
         XCTAssertFalse(footprint.isComplete)
     }
 
+    func testAppResearchSkipsRequestsWithoutABundleID() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let fixture = try XCTUnwrap(scanner.discover().first)
+        let app = InstalledApp(id: fixture.id, url: fixture.url, name: fixture.name,
+                               bundleIdentifier: nil, identity: fixture.identity,
+                               lastOpened: nil, isProtected: false, vendorUninstaller: nil)
+
+        let result = try await AppResearch.lookup(app) { _ in
+            XCTFail("A lookup without a bundle ID must make no requests")
+            return nil
+        }
+        XCTAssertNil(result)
+    }
+
+    func testAppResearchMatchesExactMacStoreBundleID() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let response = """
+        {"results":[
+            {"bundleId":"com.other.editor","kind":"mac-software","trackId":100,"trackName":"Other Editor","description":"Wrong app"},
+            {"bundleId":"\(identifier)","kind":"software","trackId":101,"trackName":"Mobile Editor","description":"Wrong platform"},
+            {"bundleId":"\(identifier)","kind":"mac-software","trackId":102,"trackName":"Editor","sellerName":"Publisher","description":"Edits documents."}
+        ]}
+        """
+
+        let result = try await AppResearch.lookup(app) { url in
+            XCTAssertEqual(url.host, "itunes.apple.com")
+            let parameters = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+            XCTAssertEqual(parameters, [
+                URLQueryItem(name: "bundleId", value: app.bundleIdentifier),
+                URLQueryItem(name: "entity", value: "macSoftware"),
+            ])
+            return Data(response.utf8)
+        }
+        let profile = try XCTUnwrap(result)
+        XCTAssertEqual(profile.title, "Editor")
+        XCTAssertEqual(profile.publisher, "Publisher")
+        XCTAssertEqual(profile.summary, "Edits documents.")
+        XCTAssertEqual(profile.sourceURL.absoluteString, "https://apps.apple.com/app/id102")
+    }
+
+    func testAppResearchFallsBackToHomebrewAndMatchesItsBundleID() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let response = """
+        {"name":["Editor"],"desc":"Edits documents.",
+         "artifacts":[{"uninstall":[{"quit":["com.other.editor","\(identifier)"]}]}]}
+        """
+
+        let result = try await AppResearch.lookup(app) { url in
+            if url.host == "itunes.apple.com" { throw URLError(.timedOut) }
+
+            XCTAssertEqual(url.host, "formulae.brew.sh")
+            XCTAssertEqual(url.path, "/api/cask/editor.json")
+            XCTAssertNil(url.query)
+            return Data(response.utf8)
+        }
+        let profile = try XCTUnwrap(result)
+        XCTAssertEqual(profile.title, "Editor")
+        XCTAssertEqual(profile.summary, "Edits documents.")
+        XCTAssertEqual(profile.sourceURL.absoluteString, "https://formulae.brew.sh/cask/editor")
+    }
+
+    func testAppResearchRejectsHomebrewNameOnlyMatch() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let response = """
+        {"name":["Editor"],"desc":"A different app.",
+         "artifacts":[{"app":["Editor.app"]},{"uninstall":[{"quit":"com.other.editor"}]}]}
+        """
+
+        let result = try await AppResearch.lookup(app) { url in
+            url.host == "itunes.apple.com" ? Data(#"{"results":[]}"#.utf8) : Data(response.utf8)
+        }
+        XCTAssertNil(result)
+    }
+
+    func testAppResearchCanMatchCasksThatPublishOnlyAPreferencesPath() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+        let response = """
+        {"name":["Editor"],"desc":"Edits documents.",
+         "artifacts":[{"app":["Editor.app"]},{"zap":[{"trash":"~/Library/Preferences/\(identifier).plist"}]}]}
+        """
+
+        let result = try await AppResearch.lookup(app) { url in
+            url.host == "itunes.apple.com" ? nil : Data(response.utf8)
+        }
+        XCTAssertEqual(result?.summary, "Edits documents.")
+    }
+
     func testLastOpenedLabelBuckets() throws {
         let now = Date(timeIntervalSince1970: 1_000_000)
         func label(_ seconds: TimeInterval) -> String {

@@ -368,6 +368,8 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     identityHeader(for: row)
+                    AppResearchButton(app: row.app)
+                        .id(ObjectIdentifier(row))
                     if let footprint = row.footprint {
                         storageCard(for: footprint)
                         relatedFiles(for: row, footprint: footprint)
@@ -881,6 +883,112 @@ private struct AppIcon: View {
             .aspectRatio(contentMode: .fit)
             .frame(width: size, height: size)
             .accessibilityHidden(true)
+    }
+}
+
+private struct AppResearchButton: View {
+    let app: InstalledApp
+    @State private var showingResearch = false
+
+    var body: some View {
+        Button {
+            showingResearch = true
+        } label: {
+            Label("Research App…", systemImage: "magnifyingglass")
+        }
+        .controlSize(.small)
+        .popover(isPresented: $showingResearch, arrowEdge: .bottom) {
+            AppResearchPanel(app: app)
+        }
+    }
+}
+
+private struct AppResearchPanel: View {
+    let app: InstalledApp
+
+    private enum Phase {
+        case ready
+        case loading
+        case found(AppResearch.Profile)
+        case noMatch
+        case failed
+    }
+
+    @State private var phase: Phase = .ready
+    @State private var request: UUID?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(verbatim: title).font(.headline)
+            switch phase {
+            case .ready:
+                if app.bundleIdentifier == nil {
+                    Text("This app has no bundle ID to match against a public listing.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Look up this app’s name and bundle ID with Apple and Homebrew.")
+                        .foregroundStyle(.secondary)
+                    Button("Look Up Online", action: startLookup)
+                        .buttonStyle(.borderedProminent)
+                }
+            case .loading:
+                HStack {
+                    ProgressView("Looking up the app…").controlSize(.small)
+                    Spacer()
+                    Button("Cancel") {
+                        request = nil
+                        phase = .ready
+                    }
+                }
+            case .found(let profile):
+                if let publisher = profile.publisher {
+                    Text(verbatim: publisher).font(.caption).foregroundStyle(.secondary)
+                }
+                Text(verbatim: profile.summary)
+                    .lineLimit(10)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Link("View on \(profile.sourceName)", destination: profile.sourceURL)
+            case .noMatch:
+                Text("No matching description was found in the Mac App Store or Homebrew.")
+                    .foregroundStyle(.secondary)
+            case .failed:
+                Text("The lookup couldn’t finish. Check your connection and try again.")
+                    .foregroundStyle(.secondary)
+                Button("Try Again", action: startLookup)
+            }
+        }
+        .padding(16)
+        .frame(width: 350, alignment: .leading)
+        .task(id: request) {
+            guard let request else { return }
+            await lookUp(request)
+        }
+        .onDisappear {
+            request = nil
+            phase = .ready
+        }
+    }
+
+    private var title: String {
+        if case .found(let profile) = phase { return profile.title }
+        return "About \(app.name)"
+    }
+
+    private func startLookup() {
+        phase = .loading
+        request = UUID()
+    }
+
+    private func lookUp(_ requestID: UUID) async {
+        do {
+            let profile = try await AppResearch.lookup(app)
+            guard !Task.isCancelled, request == requestID else { return }
+            phase = profile.map(Phase.found) ?? .noMatch
+        } catch {
+            guard !Task.isCancelled, request == requestID else { return }
+            phase = .failed
+        }
     }
 }
 
