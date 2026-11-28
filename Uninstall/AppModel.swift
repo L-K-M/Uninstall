@@ -28,6 +28,8 @@ final class AppModel {
     private(set) var rows: [AppRow] = []
     private(set) var isScanning = false
     private(set) var completedScans = 0
+    private(set) var incompleteLocations: [URL] = []
+    private(set) var hasCompleteDiscovery = false
     private(set) var removingName: String?
     private(set) var runningPaths: Set<String> = []
     private(set) var status: String?
@@ -56,16 +58,21 @@ final class AppModel {
         scanTask?.cancel()
         isScanning = true
         completedScans = 0
+        hasCompleteDiscovery = false
+        incompleteLocations = []
         refreshRunningApps()
         let scanner = scanner
         let includeContainers = includeContainers
 
         scanTask = Task {
-            let apps = await withTaskGroup(of: [InstalledApp].self) { group in
-                group.addTask { scanner.discover() }
-                return await group.next() ?? []
+            let discovery = await withTaskGroup(of: AppDiscovery.self) { group in
+                group.addTask { scanner.discoverWithDiagnostics() }
+                return await group.next()
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let discovery else { return }
+            let apps = discovery.apps
+            incompleteLocations = discovery.incompleteLocations
+            hasCompleteDiscovery = incompleteLocations.isEmpty
 
             let counts = apps.reduce(into: [String: Int]()) { counts, app in
                 if let identifier = app.bundleIdentifier {
@@ -144,8 +151,11 @@ final class AppModel {
     }
 
     func prepareRemoval(for row: AppRow, relatedIDs: Set<String>) {
-        guard !row.app.isProtected, removingName == nil, !isRunning(row.app) else { return }
-        let related = row.hasOtherInstallations ? [] : (row.footprint?.relatedItems ?? []).filter {
+        guard removingName == nil, pendingPlan == nil,
+              let current = rows.first(where: { $0.id == row.id && $0.app.identity == row.app.identity }),
+              !current.app.isProtected, !isRunning(current.app)
+        else { return }
+        let related = current.hasOtherInstallations || !hasCompleteDiscovery ? [] : (current.footprint?.relatedItems ?? []).filter {
             relatedIDs.contains($0.id) && $0.canRemove
         }
         pendingPlan = RemovalPlan(app: row.app, relatedItems: related)
@@ -154,6 +164,11 @@ final class AppModel {
     func confirmRemoval(_ plan: RemovalPlan) {
         guard pendingPlan?.id == plan.id, removingName == nil else { return }
         pendingPlan = nil
+        if !plan.relatedItems.isEmpty, !hasCompleteDiscovery {
+            notice = RemovalNotice(title: "App discovery is incomplete",
+                                   message: "Scan all app locations again before removing related files.")
+            return
+        }
 
         let app = plan.app
         let activeApps = NSWorkspace.shared.runningApplications

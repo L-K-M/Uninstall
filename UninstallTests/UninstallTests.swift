@@ -257,11 +257,120 @@ final class UninstallTests: XCTestCase {
         XCTAssertTrue(longName.hasPrefix("App ("))
     }
 
+    func testDiscoveryDistinguishesRequiredOptionalAndUninspectableLocations() async throws {
+        try makeApp(relativePath: "Editor.app")
+        let broken = apps.appendingPathComponent("Broken.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: broken, withIntermediateDirectories: true)
+        let required = root.appendingPathComponent("MissingRequired", isDirectory: true)
+        let optional = root.appendingPathComponent("MissingOptional", isDirectory: true)
+        let scanner = AppScanner(applicationDirectories: [apps, required, optional], libraryDirectory: library,
+                                 optionalDirectories: [optional])
+        let result = await scanner.discoverConcurrently()
+        XCTAssertEqual(result.apps.map(\.name), ["Editor"])
+        XCTAssertEqual(Set(result.incompleteLocations.map(\.path)), Set([required.path, broken.resolvingSymlinksInPath().path]))
+    }
+
+    func testMeasuresExactMatchAdditionalLeftoverLocations() throws {
+        try makeApp(relativePath: "Editor.app")
+        let app = try XCTUnwrap(scanner.discover().first)
+
+        let locations: [(path: String, category: RelatedCategory, directory: Bool)] = [
+            ("LaunchAgents/\(identifier).plist", .launchAgent, false),
+            ("Preferences/\(identifier)", .preferences, true),
+            ("Application Scripts/\(identifier).plist", .scripts, false),
+            ("PreferencePanes/\(identifier).prefPane", .preferencePane, true),
+            ("Internet Plug-Ins/\(identifier).plugin", .plugin, true),
+            ("QuickLook/\(identifier).qlgenerator", .quickLook, true),
+            ("Application Support/CrashReporter/\(identifier)", .diagnostics, true),
+            ("PreferencePanes/\(identifier)", .preferencePane, true),
+            ("Internet Plug-Ins/\(identifier)", .plugin, true),
+        ]
+        var fixtureFiles: [URL] = []
+        for location in locations {
+            let url = library.appendingPathComponent(location.path)
+            if location.directory {
+                let leaf = url.appendingPathComponent("Contents/Info.plist")
+                try makeFile(at: leaf)
+                fixtureFiles.append(leaf)
+            } else {
+                try makeFile(at: url)
+                fixtureFiles.append(url)
+            }
+        }
+
+        // Similarly named neighbours must not be treated as leftovers.
+        try makeFile(at: library.appendingPathComponent("LaunchAgents/\(identifier)Extra.plist"))
+        try makeFile(at: library.appendingPathComponent("PreferencePanes/\(identifier)Other.prefPane/Contents/Info.plist"))
+        try makeFile(at: library.appendingPathComponent("Preferences/\(identifier)Extra/Settings.plist"))
+
+        let footprint = scanner.measure(app)
+        XCTAssertTrue(footprint.isComplete)
+        XCTAssertEqual(footprint.relatedItems.count, locations.count)
+        XCTAssertTrue(footprint.relatedItems.allSatisfy(\.canRemove))
+        XCTAssertFalse(footprint.relatedItems.contains { $0.category.selectedByDefault })
+        let byPath = Dictionary(uniqueKeysWithValues: footprint.relatedItems.map { ($0.url.path, $0.category) })
+        for location in locations {
+            let url = library.appendingPathComponent(location.path)
+            XCTAssertEqual(byPath[url.path], location.category, "missing \(location.path)")
+        }
+        XCTAssertNil(byPath[library.appendingPathComponent("LaunchAgents/\(identifier)Extra.plist").path])
+        XCTAssertNil(byPath[library.appendingPathComponent("PreferencePanes/\(identifier)Other.prefPane").path])
+        XCTAssertNil(byPath[library.appendingPathComponent("Preferences/\(identifier)Extra").path])
+        let expectedBytes = try fixtureFiles.reduce(into: Int64(0)) {
+            $0 += try allocatedBytes($1)
+        }
+        XCTAssertEqual(footprint.relatedBytes, expectedBytes)
+    }
+
+    func testHardLinksAcrossRelatedCategoriesAreCountedOnce() throws {
+        try makeApp(relativePath: "Editor.app")
+        let cache = library.appendingPathComponent("Caches/\(identifier)/data")
+        try makeFile(at: cache)
+        let log = library.appendingPathComponent("Logs/\(identifier)/data")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.linkItem(at: cache, to: log)
+        let footprint = scanner.measure(try XCTUnwrap(scanner.discover().first))
+        XCTAssertEqual(footprint.relatedBytes, try allocatedBytes(cache))
+    }
+
+    func testDiscoversBundledUninstaller() throws {
+        try makeApp(relativePath: "Editor.app")
+        let uninstaller = try makeApp(relativePath: "Editor.app/Contents/Uninstall Editor.app")
+        XCTAssertEqual(scanner.discover().first?.vendorUninstaller?.path, uninstaller.resolvingSymlinksInPath().path)
+    }
+
+    func testBundleIdentifiersWithExtraCharactersAreScanned() throws {
+        let customIdentifier = "ch.lkmc.Uninstall.Editor_Tool"
+        try makeApp(relativePath: "Editor.app", bundleIdentifier: customIdentifier)
+        try makeFile(at: library.appendingPathComponent("Caches/\(customIdentifier)/data"))
+        let app = try XCTUnwrap(scanner.discover().first)
+        XCTAssertEqual(app.bundleIdentifier, customIdentifier)
+
+        let footprint = scanner.measure(app)
+        let cache = try XCTUnwrap(footprint.relatedItems.first { $0.category == .cache })
+        XCTAssertTrue(cache.canRemove)
+        XCTAssertTrue(footprint.isComplete)
+    }
+
+    func testUnexpectedCandidateErrorsAreVisibleInsteadOfAbsent() throws {
+        try makeApp(relativePath: "Editor.app")
+        // A regular file where the Caches directory should be makes lstat fail
+        // with ENOTDIR for every candidate underneath it.
+        try Data().write(to: library.appendingPathComponent("Caches"))
+        let app = try XCTUnwrap(scanner.discover().first)
+
+        let footprint = scanner.measure(app)
+        let item = try XCTUnwrap(footprint.relatedItems.first)
+        XCTAssertEqual(item.url.path, library.appendingPathComponent("Caches/\(identifier)").path)
+        XCTAssertFalse(item.canRemove)
+        XCTAssertFalse(footprint.isComplete)
+    }
+
     @discardableResult
-    private func makeApp(relativePath: String) throws -> URL {
+    private func makeApp(relativePath: String, bundleIdentifier: String? = nil) throws -> URL {
         let app = apps.appendingPathComponent(relativePath, isDirectory: true).standardizedFileURL
         let plist = app.appendingPathComponent("Contents/Info.plist")
-        let info = ["CFBundleIdentifier": identifier, "CFBundlePackageType": "APPL"]
+        let info = ["CFBundleIdentifier": bundleIdentifier ?? identifier, "CFBundlePackageType": "APPL"]
         let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         try makeFile(at: plist, data: data)
         return app
