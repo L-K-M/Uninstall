@@ -59,29 +59,26 @@ struct ContentView: View {
             }
             .frame(minWidth: 440, idealWidth: 550)
 
-            Group {
-                if model.batchSelection.count > 1 {
-                    VStack(spacing: 12) {
-                        ContentUnavailableView("\(model.batchSelection.count) Apps Selected", systemImage: "square.stack")
-                        Button("Review Batch…") { model.prepareBatch(relatedIDs: checkedFiles) }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(model.removingName != nil)
-                    }
-                } else if let row = model.selectedRow {
+            VStack(spacing: 0) {
+                if let receipt = model.receipt {
+                    receiptCard(for: receipt)
+                    Divider()
+                }
+                if !model.checkedApps.isEmpty || model.tableSelection.count > 1 {
+                    removalSelectionControls
+                    Divider()
+                }
+                if let row = model.selectedRow {
                     details(for: row)
-                } else if let lastReceipt = model.receipt {
-                    VStack(spacing: 0) {
-                        receiptCard(for: lastReceipt)
-                        Divider()
-                        ContentUnavailableView("Select an App", systemImage: "macwindow",
-                                               description: Text("Review another app’s storage and choose what to remove."))
-                    }
                 } else {
-                    ContentUnavailableView("Select an App", systemImage: "macwindow",
-                                           description: Text("Review its storage and choose what to remove."))
+                    if model.tableSelection.count <= 1 {
+                        ContentUnavailableView("Select an App", systemImage: "macwindow",
+                                               description: Text("Review its storage and choose what to remove."))
+                    }
+                    Spacer(minLength: 0)
                 }
             }
-            .frame(minWidth: 320, idealWidth: 380, maxHeight: .infinity)
+            .frame(minWidth: 320, idealWidth: 380, maxHeight: .infinity, alignment: .top)
         }
         .frame(minWidth: 770, minHeight: 470)
         .toolbar {
@@ -212,21 +209,19 @@ struct ContentView: View {
     }
 
     private var appList: some View {
-        @Bindable var model = model
         let rows = visibleRows
 
         let selection = Binding(
-            get: { model.batchSelection },
+            get: { model.tableSelection },
             set: { ids in
-                let hidden = model.batchSelection.subtracting(rows.map(\.id))
-                let selected = ids.union(hidden)
-                model.batchSelection = selected
-                model.selection = selected.count == 1 ? selected.first : nil
+                let hidden = model.tableSelection.subtracting(rows.map(\.id))
+                model.tableSelection = ids.union(hidden)
             }
         )
         return Table(rows, selection: selection, sortOrder: tableSortOrder) {
             TableColumn("App", value: \.name) { row in
                 HStack(spacing: 8) {
+                    appCheckbox(for: row)
                     AppIcon(url: row.app.url, size: 24)
                     Text(row.name).lineLimit(1)
                     if model.isRunning(row.app) {
@@ -270,7 +265,7 @@ struct ContentView: View {
         }
         .overlay {
             if rows.isEmpty {
-                if model.isScanning && model.rows.isEmpty {
+                if model.isDiscovering && model.rows.isEmpty {
                     ProgressView("Finding installed apps…")
                 } else if !search.isEmpty || filter != .all {
                     ContentUnavailableView.search(text: search)
@@ -282,6 +277,17 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    private func appCheckbox(for row: AppRow) -> some View {
+        let isChecked = model.checkedApps.contains(row.id)
+        return Toggle("Include \(row.name) in batch removal", isOn: Binding(
+            get: { model.checkedApps.contains(row.id) },
+            set: { model.setChecked($0, for: row) }
+        ))
+        .toggleStyle(.checkbox)
+        .labelsHidden()
+        .disabled(row.app.isProtected || model.removingName != nil || (!isChecked && model.isRunning(row.app)))
     }
 
     @ViewBuilder
@@ -302,6 +308,7 @@ struct ContentView: View {
                         }
                     }
                 }
+                .disabled(!model.canReviewRemoval)
             }
         }
         .disabled(model.removingName != nil)
@@ -312,14 +319,13 @@ struct ContentView: View {
             if let removing = model.removingName {
                 ProgressView().controlSize(.small)
                 Text("Moving \(removing) to Trash…")
-            } else if model.isScanning {
-                if model.rows.isEmpty {
-                    Text("Finding apps…")
-                } else {
-                    ProgressView(value: Double(model.completedScans), total: Double(model.rows.count))
-                        .frame(width: 64)
-                    Text("Measuring \(model.completedScans) of \(model.rows.count) apps…")
-                }
+            } else if model.isDiscovering {
+                Text("Finding apps…")
+            } else if model.isScanning && !model.rows.isEmpty {
+                let completed = model.completedScans
+                ProgressView(value: Double(completed), total: Double(model.rows.count))
+                    .frame(width: 64)
+                Text("Measuring \(completed) of \(model.rows.count) apps…")
             } else if let status = model.status {
                 Image(systemName: "checkmark.circle")
                     .accessibilityHidden(true)
@@ -339,12 +345,29 @@ struct ContentView: View {
         .accessibilityIdentifier("scanStatus")
     }
 
+    private var removalSelectionControls: some View {
+        let checked = model.checkedApps.count
+        let count = checked > 0 ? checked : model.tableSelection.count
+        return HStack(spacing: 10) {
+            Text(count == 1 ? "1 app selected" : "\(count) apps selected")
+                .font(.callout.weight(.medium))
+            Spacer(minLength: 0)
+            if checked > 0 {
+                Button("Clear") { model.clearCheckedApps() }
+                    .accessibilityLabel("Clear app checkboxes")
+                    .disabled(model.removingName != nil)
+            }
+            Button(count == 1 ? "Review App…" : "Review Batch…") {
+                model.prepareSelectedRemoval(relatedIDs: checkedFiles)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!model.canReviewRemoval)
+        }
+        .padding(14)
+    }
+
     private func details(for row: AppRow) -> some View {
         VStack(spacing: 0) {
-            if let lastReceipt = model.receipt {
-                receiptCard(for: lastReceipt)
-                Divider()
-            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     identityHeader(for: row)
@@ -697,7 +720,7 @@ struct ContentView: View {
     // MARK: Footer
 
     private func controls(for row: AppRow) -> some View {
-        let blocked = row.app.isProtected || model.isRunning(row.app) || model.removingName != nil
+        let blocked = row.app.isProtected || model.isRunning(row.app) || !model.canReviewRemoval
         let sharedData = row.hasOtherInstallations
         let selected = checkedFiles(for: row)
         let removeFiles = !selected.isEmpty && !sharedData

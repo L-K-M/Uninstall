@@ -91,9 +91,7 @@ enum AppRemoval {
     static func runBatch(
         _ plans: [RemovalPlan],
         isInUse: (RemovalPlan) -> Bool,
-        execute: (RemovalPlan) async -> RemovalResult = { plan in
-            await Task.detached { perform(plan) }.value
-        }
+        execute: (RemovalPlan) async -> RemovalResult = performInBackground
     ) async -> BatchRemovalResult {
         let batch = RemovalBatch(plans: plans)
         guard !batch.hasOverlappingPaths else {
@@ -121,6 +119,10 @@ enum AppRemoval {
         return batchResult
     }
 
+    static func performInBackground(_ plan: RemovalPlan) async -> RemovalResult {
+        await Task.detached { perform(plan) }.value
+    }
+
     static func perform(
         _ plan: RemovalPlan,
         moveWithAuthorization: (InstalledApp) throws -> URL? = AdministratorTrash.move,
@@ -143,8 +145,7 @@ enum AppRemoval {
         for item in items {
             guard isUnchanged(item.url, identity: item.identity) else {
                 problems.append(changedMessage(item.url))
-                if moved.isEmpty { break }
-                continue
+                break
             }
 
             let original = TrashRecovery.capture(item.url, identity: item.identity)

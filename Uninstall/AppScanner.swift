@@ -100,6 +100,25 @@ struct AppFootprint: Sendable {
     var isComplete: Bool {
         bundle.isComplete && relatedInventoryComplete && relatedItems.allSatisfy(\.usage.isComplete)
     }
+
+    func updatingAfterMove(_ paths: Set<String>) -> AppFootprint? {
+        guard !paths.isEmpty else { return nil }
+        var changed = false
+        let remaining = relatedItems.compactMap { item -> RelatedItem? in
+            let path = item.url.path
+            if paths.contains(path) || paths.contains(where: { path.hasPrefix($0 + "/") }) {
+                changed = true
+                return nil
+            }
+            guard paths.contains(where: { $0.hasPrefix(path + "/") }) else { return item }
+            // A moved descendant invalidates the ancestor's size and removal eligibility.
+            changed = true
+            return RelatedItem(url: item.url, category: item.category, identity: item.identity,
+                               usage: .unavailable, needsContainerScan: item.needsContainerScan)
+        }
+        guard changed else { return nil }
+        return AppFootprint(bundle: bundle, relatedItems: remaining, relatedInventoryComplete: relatedInventoryComplete)
+    }
 }
 
 struct AppDiscovery: Sendable {

@@ -263,7 +263,7 @@ struct RemovalNotice: Identifiable {
 final class AppModel {
     private(set) var rows: [AppRow] = []
     private(set) var isScanning = false
-    private(set) var completedScans = 0
+    private(set) var isDiscovering = false
     private(set) var incompleteLocations: [URL] = []
     private(set) var hasCompleteDiscovery = false
     private(set) var frozenRowRanks: [String: Int]?
@@ -276,21 +276,51 @@ final class AppModel {
     private(set) var restoring = false
     private(set) var recoveryRecords = RecoveryHistory.load()
     var recoveryNotice: RemovalNotice?
-    var selection: String?
+    var tableSelection: Set<String> = []
+    private(set) var checkedApps: Set<String> = []
     var pendingPlan: RemovalPlan?
     var pendingBatch: RemovalBatch?
-    var batchSelection: Set<String> = []
     var notice: RemovalNotice?
     var receipt: RemovalReceipt?
 
-    @ObservationIgnored private let scanner = AppScanner.standard
+    @ObservationIgnored private let scanner: AppScanner
+    @ObservationIgnored private let executeRemoval: (RemovalPlan) async -> RemovalResult
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var scanGeneration = UUID()
+    @ObservationIgnored private var movedPathsDuringScan: Set<String> = []
     @ObservationIgnored private var didStart = false
     @ObservationIgnored private var includeContainers = false
     @ObservationIgnored private var observedLaunches = UserDefaults.standard.object(forKey: "observedLaunches") as? [String: Double] ?? [:]
 
-    var selectedRow: AppRow? { rows.first { $0.id == selection } }
+    init(scanner: AppScanner = .standard,
+         executeRemoval: @escaping (RemovalPlan) async -> RemovalResult = AppRemoval.performInBackground) {
+        self.scanner = scanner
+        self.executeRemoval = executeRemoval
+    }
+
+    var completedScans: Int { rows.count { $0.footprint != nil } }
+
+    var selectedRow: AppRow? {
+        guard tableSelection.count == 1, let id = tableSelection.first else { return nil }
+        return rows.first { $0.id == id }
+    }
+
+    var canReviewRemoval: Bool {
+        !isDiscovering && removingName == nil && !restoring && pendingPlan == nil && pendingBatch == nil
+    }
+
+    func setChecked(_ checked: Bool, for row: AppRow) {
+        if checked {
+            guard !row.app.isProtected, !isRunning(row.app) else { return }
+            checkedApps.insert(row.id)
+        } else {
+            checkedApps.remove(row.id)
+        }
+    }
+
+    func clearCheckedApps() {
+        checkedApps.removeAll()
+    }
 
     static func row(_ row: AppRow, matches filter: AppFilter, isRunning: Bool) -> Bool {
         switch filter {
@@ -347,8 +377,9 @@ final class AppModel {
         let generation = UUID()
         scanGeneration = generation
         frozenRowRanks = Dictionary(uniqueKeysWithValues: orderedRows.enumerated().map { ($0.element.id, $0.offset) })
+        movedPathsDuringScan.removeAll()
         isScanning = true
-        completedScans = 0
+        isDiscovering = true
         if !preservingStatus { status = nil }
         refreshRunningApps()
         let scanner = scanner
@@ -359,6 +390,7 @@ final class AppModel {
             defer {
                 if scanGeneration == generation {
                     isScanning = false
+                    isDiscovering = false
                     frozenRowRanks = nil
                 }
             }
@@ -373,25 +405,30 @@ final class AppModel {
                     counts[identifier.lowercased(), default: 0] += 1
                 }
             }
-            rows = apps.map { app in
+            let checkedIdentities = Dictionary(uniqueKeysWithValues: rows.filter { checkedApps.contains($0.id) }
+                .map { ($0.id, $0.app.identity) })
+            let discoveredRows = apps.map { app in
                 let copies = counts[app.bundleIdentifier?.lowercased() ?? "", default: 0]
                 return AppRow(app: app, observedLaunch: observedLaunch(for: app), hasOtherInstallations: copies > 1)
             }
+            rows = discoveredRows
+            isDiscovering = false
             refreshRunningApps()
             if hasCompleteDiscovery { pruneObservedLaunches() }
             let rowIDs = Set(rows.map(\.id))
-            batchSelection.formIntersection(rowIDs)
-            if selection.map({ !rowIDs.contains($0) }) == true { selection = nil }
+            tableSelection.formIntersection(rowIDs)
+            checkedApps = Set(rows.filter { checkedIdentities[$0.id] == $0.app.identity }.map(\.id))
 
+            let selectedID = tableSelection.count == 1 ? tableSelection.first : nil
             let order = ScanCoordinator.measurementOrder(count: apps.count,
-                                                        preferring: apps.firstIndex { $0.id == selection })
+                                                        preferring: apps.firstIndex { $0.id == selectedID })
             await ScanCoordinator.measure(scanner, apps: apps, order: order, includingContainers: includeContainers) {
                 updates in
                 guard scanGeneration == generation else { return }
                 for (index, footprint) in updates {
-                    rows[index].footprint = footprint
+                    // Removal can shrink the table while this scan is measuring.
+                    discoveredRows[index].footprint = footprint.updatingAfterMove(movedPathsDuringScan) ?? footprint
                 }
-                completedScans += updates.count
             }
         }
     }
@@ -441,16 +478,17 @@ final class AppModel {
     }
 
     func prepareRemoval(for row: AppRow, relatedIDs: Set<String>) {
-        guard removingName == nil, !restoring, pendingPlan == nil, pendingBatch == nil,
+        guard canReviewRemoval,
               let plan = makePlan(for: row, relatedIDs: relatedIDs) else { return }
         receipt = nil
         pendingPlan = plan
     }
 
-    func prepareBatch(relatedIDs: (AppRow) -> Set<String>) {
-        guard removingName == nil, !restoring, pendingPlan == nil, pendingBatch == nil else { return }
-        let selected = orderedRows.filter { batchSelection.contains($0.id) }
-        guard selected.count > 1 else { return }
+    func prepareSelectedRemoval(relatedIDs: (AppRow) -> Set<String>) {
+        guard canReviewRemoval else { return }
+        let ids = checkedApps.isEmpty ? tableSelection : checkedApps
+        let selected = orderedRows.filter { ids.contains($0.id) }
+        guard !selected.isEmpty, selected.count == ids.count else { return }
         var plans: [RemovalPlan] = []
         var blocked: [String] = []
         for row in selected {
@@ -462,7 +500,13 @@ final class AppModel {
         }
         guard blocked.isEmpty else {
             notice = RemovalNotice(title: "Some selected apps can’t be moved",
-                                   message: blocked.joined(separator: "\n"))
+                                   message: blocked.joined(separator: "\n")
+                                       + "\n\nQuit running apps or deselect apps that can’t be moved.")
+            return
+        }
+        if plans.count == 1 {
+            receipt = nil
+            pendingPlan = plans.first
             return
         }
         let batch = RemovalBatch(plans: plans)
@@ -523,17 +567,12 @@ final class AppModel {
             return
         }
 
-        let canUpdateRowsLocally = hasCompleteDiscovery && !isScanning
         let icons = Dictionary(uniqueKeysWithValues: plans.map { ($0.app.id, IconCache.icon(for: $0.app.url)) })
         removingName = plans.count == 1 ? first.app.name : "\(plans.count) apps"
         status = nil
-        scanGeneration = UUID()
-        scanTask?.cancel()
-        isScanning = false
-        frozenRowRanks = nil
 
         Task {
-            let batchResult = await AppRemoval.runBatch(plans, isInUse: isInUse)
+            let batchResult = await AppRemoval.runBatch(plans, isInUse: isInUse, execute: executeRemoval)
             let results = batchResult.attempted
             let records = results.flatMap { $0.1.trashed.compactMap(\.recovery) }
             if !records.isEmpty {
@@ -542,8 +581,9 @@ final class AppModel {
             }
             let stopped = batchResult.wasCancelled
             var problems = batchResult.problems
-            removingName = nil
             let moved = results.filter { $0.1.moved.contains($0.0.app.url) }
+            applyMovedItems(apps: moved.map { $0.0.app }, paths: Set(results.flatMap { $0.1.moved.map(\.path) }))
+            removingName = nil
             if let (firstMoved, firstResult) = moved.first, let icon = icons[firstMoved.app.id] {
                 if stopped { problems.append("Removal was canceled after some items moved.") }
                 if results.count < plans.count {
@@ -555,17 +595,12 @@ final class AppModel {
                 receipt = RemovalReceipt(appName: appName, icon: icon,
                                          trashURL: firstResult.trashed.first { $0.original == firstMoved.app.url }?.trash,
                                          relatedCount: relatedCount, problems: problems, appsMoved: moved.count)
-                if canUpdateRowsLocally && problems.isEmpty {
-                    for (plan, _) in moved { removeRowsAfterSuccessfulRemoval(plan.app) }
-                    return
-                }
             } else if !problems.isEmpty {
                 notice = RemovalNotice(title: "Couldn’t move the selected apps to Trash",
                                        message: problems.joined(separator: "\n\n"))
             } else if stopped {
                 status = "Removal canceled."
             }
-            refresh(preservingStatus: true)
         }
     }
 
@@ -577,6 +612,7 @@ final class AppModel {
         scanGeneration = UUID()
         scanTask?.cancel()
         isScanning = false
+        isDiscovering = false
         frozenRowRanks = nil
 
         Task {
@@ -612,13 +648,21 @@ final class AppModel {
         }
     }
 
-    private func removeRowsAfterSuccessfulRemoval(_ app: InstalledApp) {
-        Self.removeRow(app, from: &rows)
-        batchSelection.remove(app.id)
-        if selection == app.id || selection == nil { selection = batchSelection.count == 1 ? batchSelection.first : nil }
-        completedScans = rows.count
+    private func applyMovedItems(apps: [InstalledApp], paths: Set<String>) {
+        guard !paths.isEmpty else { return }
+        for app in apps {
+            Self.removeRow(app, from: &rows)
+            tableSelection.remove(app.id)
+            checkedApps.remove(app.id)
+        }
+        if isScanning { movedPathsDuringScan.formUnion(paths) }
+        for row in rows {
+            if let footprint = row.footprint, let updated = footprint.updatingAfterMove(paths) {
+                row.footprint = updated
+            }
+        }
         refreshRunningApps()
-        pruneObservedLaunches()
+        if hasCompleteDiscovery { pruneObservedLaunches() }
     }
 
     static func removeRow(_ app: InstalledApp, from rows: inout [AppRow]) {

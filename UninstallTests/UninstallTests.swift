@@ -146,6 +146,30 @@ final class UninstallTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: app.url.path))
     }
 
+    func testRelatedFileChangedDuringRemovalStopsFurtherMoves() throws {
+        try makeApp(relativePath: "Editor.app")
+        let cache = library.appendingPathComponent("Caches/\(identifier)")
+        let logs = library.appendingPathComponent("Logs/\(identifier)")
+        try makeFile(at: cache)
+        try makeFile(at: logs)
+        let app = try XCTUnwrap(scanner.discover().first)
+        let items = scanner.measure(app).relatedItems
+        XCTAssertEqual(items.map(\.url.path), [cache.path, logs.path])
+
+        let result = AppRemoval.perform(RemovalPlan(app: app, relatedItems: items), moveToTrash: { url in
+            XCTAssertEqual(url, app.url)
+            let destination = url.appendingPathExtension("moved")
+            try FileManager.default.moveItem(at: url, to: destination)
+            try FileManager.default.moveItem(at: cache, to: cache.appendingPathExtension("old"))
+            try makeFile(at: cache)
+            return destination
+        })
+
+        XCTAssertEqual(result.moved, [app.url])
+        XCTAssertEqual(result.problems.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logs.path))
+    }
+
     func testOnlySelectedRelatedFilesAreMovedAndPartialFailureIsReported() throws {
         try makeApp(relativePath: "Editor.app")
         for path in ["Caches/\(identifier)", "Logs/\(identifier)", "Preferences/\(identifier).plist"] {
@@ -629,6 +653,57 @@ final class UninstallTests: XCTestCase {
         XCTAssertEqual(rows.first?.footprint?.totalBytes, measured)
     }
 
+    @MainActor
+    func testPartialBatchRemovalKeepsSurvivingMeasurements() async throws {
+        try makeApp(relativePath: "A.app")
+        try makeApp(relativePath: "B.app")
+        try makeApp(relativePath: "C.app")
+        var attempts = 0
+        let model = AppModel(scanner: scanner, executeRemoval: { plan in
+            attempts += 1
+            guard attempts == 1 else {
+                return RemovalResult(moved: [], problems: ["Fixture move failed."])
+            }
+            return AppRemoval.perform(plan, moveToTrash: { url in
+                let destination = url.appendingPathExtension("moved")
+                try FileManager.default.moveItem(at: url, to: destination)
+                return destination
+            })
+        })
+        model.refresh()
+        try await waitFor { !model.isScanning }
+
+        for row in model.rows { model.setChecked(true, for: row) }
+        model.tableSelection = [try XCTUnwrap(model.rows.last).id]
+        model.prepareSelectedRemoval(relatedIDs: { _ in [] })
+        let batch = try XCTUnwrap(model.pendingBatch)
+        XCTAssertEqual(batch.plans.count, 3)
+        let first = try XCTUnwrap(batch.plans.first)
+        let survivors = model.rows.filter { $0.id != first.app.id }
+        XCTAssertEqual(survivors.count, 2)
+        XCTAssertTrue(survivors.allSatisfy { $0.footprint != nil })
+
+        model.confirmBatch(batch)
+        try await waitFor { model.receipt != nil }
+
+        XCTAssertFalse(model.isScanning)
+        XCTAssertEqual(model.rows.map(\.id), survivors.map(\.id))
+        XCTAssertEqual(model.rows.map(ObjectIdentifier.init), survivors.map(ObjectIdentifier.init))
+        XCTAssertEqual(model.completedScans, 2)
+        XCTAssertEqual(model.checkedApps, Set(survivors.map(\.id)))
+        XCTAssertEqual(model.receipt?.appsMoved, 1)
+        XCTAssertFalse(try XCTUnwrap(model.receipt).problems.isEmpty)
+    }
+
+    @MainActor
+    private func waitFor(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(condition(), "Timed out waiting for the model.")
+    }
+
     func testRemovalPlanCarriesPartialSizeAndDistinguishesUnmeasured() throws {
         try makeApp(relativePath: "Editor.app")
         let app = try XCTUnwrap(scanner.discover().first)
@@ -639,6 +714,26 @@ final class UninstallTests: XCTestCase {
         XCTAssertEqual(plan.selectedUsage?.bytes, 15)
         XCTAssertEqual(plan.selectedUsage?.isComplete, false)
         XCTAssertNil(RemovalPlan(app: app, relatedItems: []).selectedUsage)
+    }
+
+    func testMovedPathsUpdateOnlyOverlappingRelatedMeasurements() throws {
+        try makeApp(relativePath: "Editor.app")
+        let cache = library.appendingPathComponent("Caches/\(identifier)")
+        let cacheFile = cache.appendingPathComponent("data")
+        let prefs = library.appendingPathComponent("Preferences/\(identifier).plist")
+        try makeFile(at: cacheFile)
+        try makeFile(at: prefs)
+        let footprint = scanner.measure(try XCTUnwrap(scanner.discover().first))
+
+        XCTAssertNil(footprint.updatingAfterMove([cache.path + ".other"]))
+        let withoutCache = try XCTUnwrap(footprint.updatingAfterMove([cache.path]))
+        XCTAssertEqual(withoutCache.relatedItems.map(\.url.path), [prefs.path])
+        let withoutData = try XCTUnwrap(footprint.updatingAfterMove([cacheFile.path]))
+        let staleCache = try XCTUnwrap(withoutData.relatedItems.first)
+        XCTAssertEqual(staleCache.url.path, cache.path)
+        XCTAssertFalse(staleCache.canRemove)
+        XCTAssertFalse(withoutData.isComplete)
+        XCTAssertEqual(withoutData.bundle.bytes, footprint.bundle.bytes)
     }
 
     @MainActor
