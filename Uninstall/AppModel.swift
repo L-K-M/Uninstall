@@ -69,6 +69,7 @@ final class AppModel {
     func start() {
         guard !didStart else { return }
         didStart = true
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         refresh()
     }
 
@@ -179,7 +180,7 @@ final class AppModel {
             relatedIDs.contains($0.id) && $0.canRemove
         }
         pendingPlan = RemovalPlan(app: row.app, relatedItems: related,
-                                bundleUsage: row.footprint?.bundle ?? .unavailable)
+                                bundleUsage: row.footprint?.bundle)
     }
 
     func confirmRemoval(_ plan: RemovalPlan) {
@@ -201,6 +202,7 @@ final class AppModel {
             return
         }
 
+        let icon = NSWorkspace.shared.icon(forFile: app.url.path)
         removingName = app.name
         status = nil
         scanTask?.cancel()
@@ -214,14 +216,14 @@ final class AppModel {
             removingName = nil
             if let result {
                 let movedRelated = max(0, result.moved.count - 1)
-                if !result.problems.isEmpty {
+                if !result.problems.isEmpty && result.moved.isEmpty {
                     let title = result.moved.isEmpty ? "Couldn’t move \(app.name) to Trash" : "Some files couldn’t be moved"
                     notice = RemovalNotice(title: title, message: result.problems.joined(separator: "\n\n"))
                 }
                 if !result.moved.isEmpty {
                     status = nil
                     receipt = RemovalReceipt(appName: app.name,
-                                              icon: NSWorkspace.shared.icon(forFile: app.url.path),
+                                              icon: icon,
                                               trashURL: result.trashed.first { $0.original == app.url }?.trash,
                                               relatedCount: movedRelated, problems: result.problems)
                 } else if result.wasCancelled {

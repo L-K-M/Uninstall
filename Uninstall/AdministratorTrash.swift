@@ -2,9 +2,13 @@ import Darwin
 import Foundation
 
 enum AdministratorTrash {
-    /// Moves the app bundle to the Trash with administrator rights and returns
-    /// where it landed.
-    static func move(_ app: InstalledApp) throws -> URL {
+    enum MoveOutcome: Equatable {
+        case moved(URL?)
+        case cancelled
+        case failed(String)
+    }
+
+    static func move(_ app: InstalledApp) throws -> URL? {
         guard !app.isProtected, app.url.pathExtension.lowercased() == "app",
               AppScanner.isDirectPath(app.url), AppScanner.fileIdentity(at: app.url) == app.identity
         else {
@@ -22,7 +26,7 @@ enum AdministratorTrash {
         let sourcePath = try physicalPath(for: app.url)
         let trashPath = try physicalPath(for: trash)
         let stem = app.url.deletingPathExtension().lastPathComponent
-        let alternateName = "\(stem.utf8.count < 190 ? stem : "App") (\(UUID().uuidString)).app"
+        let alternateName = alternateName(for: stem)
         let flags = RENAME_EXCL | RENAME_NOFOLLOW_ANY
 
         let arguments = [
@@ -43,14 +47,43 @@ enum AdministratorTrash {
         process.waitUntilExit()
 
         let result = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        if process.terminationStatus == 0 {
-            if result == "cancelled" { throw CocoaError(.userCancelled) }
-            if let destination = result.split(separator: "\n", maxSplits: 1).first,
-               destination.hasPrefix("moved\t") {
-                return URL(fileURLWithPath: String(destination.dropFirst("moved\t".count)))
-            }
+        switch outcome(processStatus: process.terminationStatus, output: result) {
+        case .moved(let destination):
+            return destination
+        case .cancelled:
+            throw CocoaError(.userCancelled)
+        case .failed(let message):
+            throw MoveError(message)
         }
-        throw MoveError(result.isEmpty ? "macOS could not complete the authorized move to Trash." : result)
+    }
+
+    // Diagnostics can share the pipe, so a successful move is recognised by a
+    // unique sentinel line rather than by exact equality on the whole output.
+    static func outcome(processStatus: Int32, output: String) -> MoveOutcome {
+        let lines = output.split(separator: "\n").map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+        let sentinel = "UNINSTALL_MOVE_OK"
+        if processStatus == 0, let line = lines.first(where: { $0 == sentinel || $0.hasPrefix(sentinel + " ") }) {
+            let payload = Data(line.dropFirst(sentinel.count).utf8)
+            let path = try? JSONDecoder().decode(String.self, from: payload)
+            return .moved(path.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil })
+        }
+        if lines.contains("UNINSTALL_MOVE_CANCELLED") { return .cancelled }
+        return .failed(failureMessage(output))
+    }
+
+    private static func failureMessage(_ output: String) -> String {
+        output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "macOS could not complete the authorized move to Trash."
+            : output.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // Keep the fallback name within the filesystem name limit even for long stems.
+    static func alternateName(for stem: String) -> String {
+        let suffix = " (\(UUID().uuidString)).app"
+        let base = stem.utf8.count <= 255 - suffix.utf8.count ? stem : "App"
+        return base + suffix
     }
 
     private static func birthTime(_ identity: FileIdentity) -> String {
@@ -85,7 +118,7 @@ enum AdministratorTrash {
         try
             return do shell script commandLine with prompt "Uninstall needs administrator permission to move the selected app to the Trash." with administrator privileges
         on error messageText number errorNumber
-            if errorNumber is -128 then return "cancelled"
+            if errorNumber is -128 then return "UNINSTALL_MOVE_CANCELLED"
             error messageText number errorNumber
         end try
     end run
@@ -121,13 +154,13 @@ enum AdministratorTrash {
 
         const originalName = source.slice(source.lastIndexOf("/") + 1);
         if ($.renamex_np(source, trash + "/" + originalName, Number(flags)) === 0) {
-            return "moved\t" + trash + "/" + originalName;
+            return "UNINSTALL_MOVE_OK " + JSON.stringify(trash + "/" + originalName);
         }
         let failure = $.__error()[0];
         if (failure === Number(exists)) {
             verifyDirectory(source, device, appInode, appBirth, "The app");
             if ($.renamex_np(source, trash + "/" + alternate, Number(flags)) === 0) {
-                return "moved\t" + trash + "/" + alternate;
+                return "UNINSTALL_MOVE_OK " + JSON.stringify(trash + "/" + alternate);
             }
             failure = $.__error()[0];
         }

@@ -5,13 +5,25 @@ struct RemovalPlan: Identifiable, Sendable {
     let app: InstalledApp
     let relatedItems: [RelatedItem]
     /// The app bundle's measured size, so the confirmation can show a total.
-    let bundleUsage: DiskUsage
+    let bundleUsage: DiskUsage?
+
+    init(app: InstalledApp, relatedItems: [RelatedItem], bundleUsage: DiskUsage? = nil) {
+        self.app = app
+        self.relatedItems = relatedItems
+        self.bundleUsage = bundleUsage
+    }
+
+    var selectedUsage: DiskUsage? {
+        guard let bundleUsage else { return nil }
+        return DiskUsage(bytes: bundleUsage.bytes + relatedItems.reduce(0) { $0 + $1.usage.bytes },
+                         isComplete: bundleUsage.isComplete && relatedItems.allSatisfy(\.usage.isComplete))
+    }
 }
 
 /// One item that reached the Trash, and where it landed.
 struct MovedItem: Sendable {
     let original: URL
-    let trash: URL
+    let trash: URL?
 }
 
 struct RemovalResult: Sendable {
@@ -26,11 +38,11 @@ struct RemovalResult: Sendable {
 enum AppRemoval {
     static func perform(
         _ plan: RemovalPlan,
-        moveWithAuthorization: (InstalledApp) throws -> URL = AdministratorTrash.move,
-        moveToTrash: (URL) throws -> URL = { url in
+        moveWithAuthorization: (InstalledApp) throws -> URL? = AdministratorTrash.move,
+        moveToTrash: (URL) throws -> URL? = { url in
             var destination: NSURL?
             try FileManager.default.trashItem(at: url, resultingItemURL: &destination)
-            return destination as URL? ?? url
+            return destination as URL?
         }
     ) -> RemovalResult {
         let app = plan.app

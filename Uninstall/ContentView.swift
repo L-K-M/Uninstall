@@ -256,6 +256,7 @@ struct ContentView: View {
                             .foregroundStyle(.orange)
                             .textSelection(.enabled)
                     }
+                    Text(receipt.summary).font(.caption)
                 } else {
                     Label(receipt.summary, systemImage: "checkmark.circle.fill")
                         .font(.callout.weight(.medium))
@@ -462,8 +463,12 @@ private struct RemovalReview: View {
                         .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
             }
-            Text("The items below will move to the Trash. Caches and logs are selected by default.")
+            Text("These items will move to the Trash. Space remains in use until you empty it.")
                 .foregroundStyle(.secondary)
+            if !plan.relatedItems.isEmpty {
+                Text("Related files are matched by bundle ID. Copies outside the scanned folders may share them.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     reviewedItem(plan.app.name, url: plan.app.url, usage: plan.bundleUsage)
@@ -483,7 +488,6 @@ private struct RemovalReview: View {
                 Spacer()
                 Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
                 Button("Move to Trash", role: .destructive, action: confirm)
-                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(22)
@@ -496,16 +500,10 @@ private struct RemovalReview: View {
     }
 
     private func reviewedTotal(_ plan: RemovalPlan) -> String {
-        var bytes = plan.bundleUsage.bytes
-        var complete = plan.bundleUsage.isComplete
-        for item in plan.relatedItems {
-            bytes += item.usage.bytes
-            complete = complete && item.usage.isComplete
-        }
-        return diskSize(DiskUsage(bytes: bytes, isComplete: complete))
+        plan.selectedUsage.map(diskSize) ?? "Not measured"
     }
 
-    private func reviewedItem(_ name: String, url: URL, usage: DiskUsage) -> some View {
+    private func reviewedItem(_ name: String, url: URL, usage: DiskUsage?) -> some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).fontWeight(.medium)
@@ -514,7 +512,7 @@ private struct RemovalReview: View {
                     .textSelection(.enabled)
             }
             Spacer(minLength: 8)
-            Text(diskSize(usage)).font(.caption).monospacedDigit()
+            Text(usage.map(diskSize) ?? "Not measured").font(.caption).monospacedDigit()
         }
     }
 }
