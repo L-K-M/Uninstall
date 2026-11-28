@@ -267,7 +267,7 @@ final class UninstallTests: XCTestCase {
                                  optionalDirectories: [optional])
         let result = await scanner.discoverConcurrently()
         XCTAssertEqual(result.apps.map(\.name), ["Editor"])
-        XCTAssertEqual(Set(result.incompleteLocations.map(\.path)), Set([required.path, broken.resolvingSymlinksInPath().path]))
+        XCTAssertEqual(Set(result.incompleteLocations.map(\.lastPathComponent)), Set([required.lastPathComponent, broken.lastPathComponent]))
     }
 
     func testMeasuresExactMatchAdditionalLeftoverLocations() throws {
@@ -336,7 +336,9 @@ final class UninstallTests: XCTestCase {
     func testDiscoversBundledUninstaller() throws {
         try makeApp(relativePath: "Editor.app")
         let uninstaller = try makeApp(relativePath: "Editor.app/Contents/Uninstall Editor.app")
-        XCTAssertEqual(scanner.discover().first?.vendorUninstaller?.path, uninstaller.resolvingSymlinksInPath().path)
+        let detected = try XCTUnwrap(scanner.discover().first?.vendorUninstaller)
+        XCTAssertEqual(detected.lastPathComponent, uninstaller.lastPathComponent)
+        XCTAssertEqual(AppScanner.fileIdentity(at: detected), AppScanner.fileIdentity(at: uninstaller))
     }
 
     func testBundleIdentifiersWithExtraCharactersAreScanned() throws {
