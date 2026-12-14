@@ -1150,6 +1150,24 @@ private struct UprootSync: ViewModifier {
                       id != stage.subjectID else { return }
                 stage.present(id)
             }
+            .onChange(of: restoredDepartureID) { _, id in
+                // Put Back (or a rescan) brought the departed app back, so the hole it
+                // left is no longer true. Show it planted again, as Finder selects an
+                // item it puts back, unless other apps have been chosen since.
+                guard let id else { return }
+                if model.tableSelection.isEmpty {
+                    model.tableSelection = [id]
+                } else {
+                    stage.present(model.selectedRow?.id)
+                }
+            }
             .focusedSceneValue(\.moveToTrash, moveToTrash)
+    }
+
+    /// The app whose hole the bed is showing, once it is back in the list.
+    private var restoredDepartureID: String? {
+        guard stage.phase == .gone, let id = stage.departed?.subject.app.id,
+              model.rows.contains(where: { $0.id == id }) else { return nil }
+        return id
     }
 }

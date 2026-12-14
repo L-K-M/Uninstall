@@ -10,7 +10,7 @@ Uninstall lists installed apps. It measures each app bundle, and it also measure
 
 **During.** Grab the icon (open-hand cursor) and drag upward. The icon lags behind the pointer while the roots take strain. Partway up, the roots you left unchosen snip loose and retract into the soil. The soil gives after 52 to 72 pt of travel, depending on how much comes with the app, and the app trembles over the last fifth. Chosen roots pop out from shallowest to deepest, at most 45 ms apart and within 400 ms in total. Each one plays a pop pitched to its size and throws a puff of soil, and a Force Touch trackpad adds a detent. Release, and the app hangs above its hole with its roots dangling. A manifest lists every path that will move and every path that stays.
 
-**After.** Return confirms. The app arcs to the bin and waits at the lid until the move reports back. If the move fails, the bin spits the app out and it replants. If it succeeds, the hole remains, and the roots you kept are still visible in the soil.
+**After.** Return confirms. The app arcs to the bin and waits at the lid until the move reports back. If the move fails, the bin spits the app out and it replants. If it succeeds, the hole remains, and the roots you kept are still visible in the soil. A file that couldn't be moved is drawn back among them. Put Back on the receipt replants the app.
 
 **The detail.** System apps are set in concrete. Try to pull Safari and it shudders and refuses.
 

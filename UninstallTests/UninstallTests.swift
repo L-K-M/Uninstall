@@ -1410,6 +1410,25 @@ final class RootBedTests: XCTestCase {
         XCTAssertEqual(UprootStage.uprootThreshold(huge), 72)
     }
 
+    @MainActor
+    func testLettingGoFollowsThePointerAndKeepsTheBinForASecondDrag() {
+        let layout = RootBedLayout(width: 400, minHeight: 0, roots: [])
+        let rest = layout.restIconCenter
+        let mouth = layout.binMouth
+
+        // A flick: the soil gave with the pointer 70 pt up and the icon still 23 pt up.
+        XCTAssertEqual(UprootStage.release(pointer: CGPoint(x: rest.x, y: rest.y - 70),
+                                           icon: CGPoint(x: rest.x, y: rest.y - 23),
+                                           layout: layout, liftedDuringDrag: true), .float)
+        // Carried back over the hole, even before the icon has caught up.
+        XCTAssertEqual(UprootStage.release(pointer: CGPoint(x: rest.x + 10, y: rest.y - 12),
+                                           icon: CGPoint(x: rest.x + 40, y: rest.y - 60),
+                                           layout: layout, liftedDuringDrag: false), .replant)
+        // The drag that lifted the app can't also drop it into the bin.
+        XCTAssertEqual(UprootStage.release(pointer: mouth, icon: mouth, layout: layout, liftedDuringDrag: true), .float)
+        XCTAssertEqual(UprootStage.release(pointer: mouth, icon: mouth, layout: layout, liftedDuringDrag: false), .depart)
+    }
+
     func testSynthesizedEffectsAreDeterministicAndDoNotClip() {
         let effects: [SoundBoard.Effect] = [.grip, .pop(0), .pop(4), .snip, .thud, .swallow, .settle, .tick]
         for effect in effects {

@@ -59,6 +59,8 @@ final class UprootStage {
     @ObservationIgnored private var strain: Double = 0
     @ObservationIgnored private var dragTarget: CGPoint?
     @ObservationIgnored private var dragBase: CGPoint = .zero
+    /// Where the icon would be if it tracked the pointer exactly, during a drag.
+    @ObservationIgnored private var pointer: CGPoint = .zero
     @ObservationIgnored private var refusedThisDrag = false
     /// The drag that lifts an app can't also drop it in the bin: confirming always
     /// takes a second, deliberate act after the manifest has appeared.
@@ -142,6 +144,7 @@ final class UprootStage {
                 dragBase = icon.point
             }
         }
+        pointer = CGPoint(x: dragBase.x + translation.width, y: dragBase.y + translation.height)
         wake()
 
         switch phase {
@@ -205,19 +208,41 @@ final class UprootStage {
             strain = 0
 
         case .lifted:
-            let point = icon.point
-            if !liftedDuringDrag, hypot(point.x - layout.binMouth.x, point.y - layout.binMouth.y) < 54 {
+            switch Self.release(pointer: pointer, icon: icon.point, layout: layout, liftedDuringDrag: liftedDuringDrag) {
+            case .depart:
                 depart(subject: subject, icon: image, confirm: confirm)
-            } else if point.y > layout.restIconCenter.y - 30, abs(point.x - layout.restIconCenter.x) < 70 {
+            case .replant:
                 cancel()
                 replant()
-            } else {
+            case .float:
                 lid.target = 0
             }
 
         default:
             break
         }
+    }
+
+    /// What letting go of a lifted app does.
+    enum Release: Equatable {
+        /// Dropped into the bin: carry out the plan.
+        case depart
+        /// Carried back over its hole: put it back.
+        case replant
+        /// Anywhere else: it floats up and the manifest stays open.
+        case float
+    }
+
+    /// Going back into the hole follows the pointer, not the icon. Just after the
+    /// soil gives, the icon is still springing up from 22 to 24 pt, inside the
+    /// 30 pt hole radius, so a quick flick released then would otherwise replant
+    /// the app the user just pulled out. The bin needs the icon itself over its
+    /// mouth, and never on the drag that lifted the app.
+    static func release(pointer: CGPoint, icon: CGPoint, layout: RootBedLayout, liftedDuringDrag: Bool) -> Release {
+        if !liftedDuringDrag, hypot(icon.x - layout.binMouth.x, icon.y - layout.binMouth.y) < 54 { return .depart }
+        let rest = layout.restIconCenter
+        if pointer.y > rest.y - 30, abs(pointer.x - rest.x) < 70 { return .replant }
+        return .float
     }
 
     /// The keyboard and button path: the same pull, performed for you.
@@ -296,6 +321,9 @@ final class UprootStage {
         if let departed, !stillPresent.isEmpty {
             self.departed = DepartedSubject(subject: departed.subject, icon: departed.icon,
                                             movedRootIDs: departed.movedRootIDs.subtracting(stillPresent))
+            // The roots are drawn from `outIDs` until the bed resets, so a file that
+            // stayed must leave it too, or it keeps the solid "moves" look.
+            outIDs.subtract(stillPresent)
             for id in stillPresent { sendHome(id) }
         }
         phase = .swallowing
