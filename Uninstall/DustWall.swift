@@ -265,6 +265,19 @@ struct DustSweep {
         touching = []
     }
 
+    /// What the readout says the first time an app resists, with the reason it
+    /// counts as recently used.
+    static func resistanceNote(name: String, level: Double?, isRunning: Bool) -> String {
+        let reason = if isRunning {
+            "is running"
+        } else if level == nil {
+            "has no known last-opened date"
+        } else {
+            "was opened in the last month"
+        }
+        return "\(name) \(reason). Sweep it again within a few seconds to add it."
+    }
+
     private mutating func outcome(for id: String, kind: Kind, inPan: Bool, now: TimeInterval) -> Outcome {
         if inPan { return .alreadyInPan }
         switch kind {

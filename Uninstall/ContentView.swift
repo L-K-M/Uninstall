@@ -81,6 +81,11 @@ struct ContentView: View {
                 if let receipt = model.receipt, !stage.isInFlight {
                     receiptCard(for: receipt)
                         .transition(.opacity)
+                        .task(id: receipt.id) {
+                            // The card is the only word on how a removal went, so VoiceOver hears it too.
+                            let outcome = receipt.problems.isEmpty ? "" : "Some selected items couldn’t be moved. "
+                            AccessibilityNotification.Announcement(outcome + receipt.summary).post()
+                        }
                     Divider()
                 }
                 // On the wall, the pan is the batch selection's home.
@@ -167,6 +172,7 @@ struct ContentView: View {
             scan(includingContainers: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: .uninstallShowHistory)) { _ in
+            setDownLiftedApp()
             if model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil {
                 showingHistory = true
             }
@@ -334,7 +340,7 @@ struct ContentView: View {
         let rows = visibleRows
         let now = Date.now
         return DustWallView(tiles: rows.map { dustTile(for: $0, now: now) }, selectedIDs: model.tableSelection,
-                            pan: panSummary, readout: readout, actions: dustActions) { id in
+                            pan: panSummary, readout: readout, actions: dustActions, takesFocus: !searchFocused) { id in
             if let row = rows.first(where: { $0.id == id }) { rowActions(for: row) }
         }
         .overlay { emptyState(rows) }
@@ -344,10 +350,10 @@ struct ContentView: View {
         let running = model.isRunning(row.app)
         // Hundredths, so the passing of time between two redraws never counts as a change.
         let level = Dust.level(lastOpened: row.lastOpened, isRunning: running, now: now).map { ($0 * 100).rounded() / 100 }
-        let size = row.footprint.map { diskSize(DiskUsage(bytes: $0.totalBytes, isComplete: $0.isComplete)) } ?? "Measuring…"
         return DustTileModel(id: row.id, name: row.name, url: row.app.url, side: Dust.side(bytes: row.footprint?.totalBytes),
-                             dust: level, age: Dust.readout(lastOpened: row.lastOpened, isRunning: running, now: now),
-                             size: size, sizeBucket: UprootStage.sizeBucket(row.footprint?.totalBytes ?? 0),
+                             dust: level, lastOpened: row.lastOpened, bytes: row.footprint?.totalBytes,
+                             bytesAreComplete: row.footprint?.isComplete ?? false,
+                             sizeBucket: UprootStage.sizeBucket(row.footprint?.totalBytes ?? 0),
                              isProtected: row.app.isProtected, isRunning: running,
                              inPan: model.checkedApps.contains(row.id))
     }
@@ -606,6 +612,9 @@ struct ContentView: View {
             uproot: { uproot(row) },
             confirm: {
                 guard let plan = model.pendingPlan, plan.app.id == row.id else { return false }
+                // An app pulled from the pan tips out of it like a batch does, and an
+                // earlier batch that failed at once leaves no stale tipping behind.
+                notePanRemoval([plan.app.id])
                 model.confirmRemoval(plan)
                 return model.removingName != nil
             },
@@ -898,10 +907,21 @@ struct ContentView: View {
     }
 
     private func scan(includingContainers: Bool) {
+        setDownLiftedApp()
         guard model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil, !showingHistory else { return }
         partialApprovalsByApp.removeAll()
         model.receipt = nil
         model.refresh(includingContainers: includingContainers)
+    }
+
+    /// A scan or Put Back changes what the bed's review was built from, so an app
+    /// lifted out of the bed goes back first, as if you had chosen Keep. The bed's
+    /// review is not modal, so these commands are still in reach while it is open.
+    private func setDownLiftedApp() {
+        guard let plan = model.pendingPlan, model.pendingBatch == nil,
+              plan.app.id == stage.subjectID, stage.phase == .lifted || stage.phase == .straining else { return }
+        model.pendingPlan = nil
+        stage.replant()
     }
 
 

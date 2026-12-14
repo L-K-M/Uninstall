@@ -504,7 +504,7 @@ struct UprootManifest: View {
                     .font(.headline)
                     .monospacedDigit()
             }
-            Text("\(count) \(count == 1 ? "item moves" : "items move")\(staying > 0 ? " and \(staying) \(staying == 1 ? "stays" : "stay")" : ""). The space is freed when you empty the Trash.")
+            Text("\(Self.tally(moving: count, staying: staying)). The space is freed when you empty the Trash.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if subject.isRunning {
@@ -542,7 +542,18 @@ struct UprootManifest: View {
         .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
         .padding(.horizontal, 10)
         .padding(.bottom, 10)
-        .onAppear { order = ordered(movingIDs: movingIDs).map(\.id) }
+        .onAppear {
+            order = ordered(movingIDs: movingIDs).map(\.id)
+            // The manifest appears where you weren't looking; tell VoiceOver what it asks.
+            let tally = Self.tally(moving: count, staying: staying)
+            AccessibilityNotification.Announcement("\(plan.app.name) is lifted out. \(tally). Press Return to move it to the Trash, or Escape to keep it.").post()
+        }
+    }
+
+    /// "3 items move and 7 stay".
+    static func tally(moving: Int, staying: Int) -> String {
+        let moves = "\(moving) \(moving == 1 ? "item moves" : "items move")"
+        return staying > 0 ? "\(moves) and \(staying) \(staying == 1 ? "stays" : "stay")" : moves
     }
 
     private func ordered(movingIDs: Set<String>) -> [BedRoot] {

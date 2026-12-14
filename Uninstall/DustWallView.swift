@@ -2,7 +2,8 @@ import AppKit
 import SwiftUI
 
 /// One app as the Forgotten wall draws it. Plain values, so a tile redraws only
-/// when something it shows has changed.
+/// when something it shows has changed. The wall rebuilds every model whenever
+/// the scan reports, so the text is formatted only when a tile actually draws it.
 struct DustTileModel: Identifiable, Equatable {
     let id: String
     let name: String
@@ -10,9 +11,10 @@ struct DustTileModel: Identifiable, Equatable {
     let side: CGFloat
     /// 0...1 in hundredths; nil when the last-opened date is unknown.
     let dust: Double?
-    /// "Last opened 14 months ago".
-    let age: String
-    let size: String
+    let lastOpened: Date?
+    /// The footprint in bytes; nil while the app is still being measured.
+    let bytes: Int64?
+    let bytesAreComplete: Bool
     let sizeBucket: Int
     let isProtected: Bool
     let isRunning: Bool
@@ -22,6 +24,11 @@ struct DustTileModel: Identifiable, Equatable {
         if isProtected { return .protected }
         return (dust ?? 0) > 0 ? .dusty : .clean
     }
+
+    /// "Last opened 14 months ago".
+    var age: String { Dust.readout(lastOpened: lastOpened, isRunning: isRunning, now: .now) }
+
+    var size: String { bytes.map { diskSize(DiskUsage(bytes: $0, isComplete: bytesAreComplete)) } ?? "Measuring…" }
 
     var readout: String { "\(name) · \(age) · \(size)" }
 
@@ -74,6 +81,9 @@ struct DustWallView<Menu: View>: View {
     let pan: DustPanSummary
     let readout: DustReadout
     let actions: DustWallActions
+    /// False while you are typing in the search field, so switching lenses
+    /// doesn't take the field away from you.
+    let takesFocus: Bool
     @ViewBuilder let menu: (String) -> Menu
 
     @State private var broom = BroomBoard()
@@ -109,7 +119,7 @@ struct DustWallView<Menu: View>: View {
         }
         .coordinateSpace(name: DustSpace.lens)
         .overlay { FlightLayer(flights: flights).allowsHitTesting(false) }
-        .onAppear { focused = true }
+        .onAppear { if takesFocus { focused = true } }
         .onDisappear { readout.reset() }
     }
 
@@ -124,9 +134,12 @@ struct DustWallView<Menu: View>: View {
                     focused = true
                     actions.select(nil)
                 }
-            ForEach(layout.tiles) { tile in
-                if let model = models[tile.id] {
-                    tileView(model, frame: tile.frame, palette: palette, layout: layout)
+            TilePlacement(size: layout.size) {
+                ForEach(layout.tiles) { tile in
+                    if let model = models[tile.id] {
+                        tileView(model, frame: tile.frame, palette: palette, layout: layout)
+                            .layoutValue(key: TileFrame.self, value: tile.frame)
+                    }
                 }
             }
             BroomLayer(broom: broom, palette: palette)
@@ -161,8 +174,12 @@ struct DustWallView<Menu: View>: View {
                 menu(model.id)
             }
             .accessibilityAction { actions.select(model.id) }
-            .accessibilityAction(named: model.inPan ? "Remove from Pan" : "Add to Pan") { toggle(model, layout: layout) }
-            .position(x: frame.midX, y: frame.midY)
+            .accessibilityActions {
+                // An app that is part of macOS never goes in, so it isn't offered.
+                if !model.isProtected {
+                    Button(model.inPan ? "Remove from Pan" : "Add to Pan") { toggle(model, layout: layout) }
+                }
+            }
             .id(model.id)
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.4)))
     }
@@ -207,27 +224,31 @@ struct DustWallView<Menu: View>: View {
 
     private func toggle(_ model: DustTileModel, layout: DustWallLayout) {
         if model.inPan {
-            _ = actions.setInPan(model.id, false)
+            // The pan can't change while a removal is under way; stay quiet then.
+            guard !actions.setInPan(model.id, false) else { return }
             SoundBoard.shared.play(.tick, volume: 0.5)
         } else {
             collect(model, layout: layout)
         }
     }
 
-    /// Into the pan: the tile's icon flies down and clicks as it lands.
-    private func collect(_ model: DustTileModel, layout: DustWallLayout) {
+    /// Into the pan: the tile's icon flies down and clicks as it lands. Returns
+    /// whether the app went in, so nothing plays or puffs when it didn't.
+    @discardableResult
+    private func collect(_ model: DustTileModel, layout: DustWallLayout) -> Bool {
         guard !model.isProtected else {
             refuse(model)
-            return
+            return false
         }
-        guard actions.setInPan(model.id, true) else { return }
+        guard actions.setInPan(model.id, true) else { return false }
         guard !reduceMotion, let frame = layout.frame(of: model.id) else {
             SoundBoard.shared.play(.land(model.sizeBucket), volume: 0.85)
-            return
+            return true
         }
         let landed = pan.items.filter { !flights.flying.contains($0.id) }.count
         flights.launch(id: model.id, url: model.url, from: frame, slot: landed + flights.flying.count,
                        bucket: model.sizeBucket, now: ProcessInfo.processInfo.systemUptime)
+        return true
     }
 
     private func refuse(_ model: DustTileModel) {
@@ -253,6 +274,8 @@ struct DustWallView<Menu: View>: View {
                 if !broom.isSweeping {
                     guard !broom.declined else { return }
                     guard Self.modifiers().contains(.option) else {
+                        // A click with a little trackpad drift isn't a drag worth explaining.
+                        guard hypot(value.translation.width, value.translation.height) >= Self.hintDistance else { return }
                         broom.declined = true
                         readout.show("Hold ⌥ Option while you drag to sweep dusty apps into the pan.")
                         return
@@ -276,16 +299,14 @@ struct DustWallView<Menu: View>: View {
     private func sweep(_ model: DustTileModel, outcome: DustSweep.Outcome, layout: DustWallLayout, now: Double) {
         switch outcome {
         case .collected:
-            collect(model, layout: layout)
-            if let frame = layout.frame(of: model.id) {
-                broom.puff(at: CGPoint(x: frame.midX, y: frame.midY), size: frame.width, now: now, reduceMotion: reduceMotion)
-            }
+            guard collect(model, layout: layout), let frame = layout.frame(of: model.id) else { return }
+            broom.puff(at: CGPoint(x: frame.midX, y: frame.midY), size: frame.width, now: now, reduceMotion: reduceMotion)
         case .resisted:
             bounce(model.id, .resist)
             SoundBoard.shared.play(.nudge, volume: 0.7)
             if !broom.explainedResistance {
                 broom.explainedResistance = true
-                readout.show("\(model.name) was opened recently. Sweep it again to add it.")
+                readout.show(DustSweep.resistanceNote(name: model.name, level: model.dust, isRunning: model.isRunning))
             }
         case .refused:
             refuse(model)
@@ -294,10 +315,36 @@ struct DustWallView<Menu: View>: View {
         }
     }
 
+    /// How far a drag without Option travels before the wall explains the broom.
+    private static var hintDistance: CGFloat { 12 }
+
     /// The modifier keys of the event being handled, or the keyboard's state.
     static func modifiers() -> NSEvent.ModifierFlags {
         NSEvent.modifierFlags.union(NSApp.currentEvent?.modifierFlags ?? [])
     }
+}
+
+/// Puts each tile at the frame `DustWallLayout` gave it. Unlike `.position`, a
+/// tile keeps its own bounds, so scrolling to the selection reaches the tile and a
+/// leaving tile shrinks around its own centre rather than the wall's.
+private struct TilePlacement: Layout {
+    let size: CGSize
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for subview in subviews {
+            let frame = subview[TileFrame.self]
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                          anchor: .topLeading, proposal: ProposedViewSize(frame.size))
+        }
+    }
+}
+
+private struct TileFrame: LayoutValueKey {
+    static let defaultValue = CGRect.zero
 }
 
 // MARK: - Tile
@@ -1091,7 +1138,10 @@ final class DustReadout {
         }
     }
 
+    /// A short explanation, also spoken by VoiceOver, since it answers something
+    /// you just did. Hover readouts are not announced.
     func show(_ text: String) {
+        AccessibilityNotification.Announcement(text).post()
         message = text
         clearMessage?.cancel()
         clearMessage = Task { [weak self] in

@@ -1603,6 +1603,21 @@ final class DustWallTests: XCTestCase {
         XCTAssertEqual(late.advance(touched: ["new"], kind: kind, inPan: inPan, now: 4.5), [reached("new", .resisted)])
     }
 
+    func testResistanceNoteNamesWhyAnAppCountsAsRecent() {
+        XCTAssertEqual(DustSweep.resistanceNote(name: "Mail", level: 0, isRunning: true),
+                       "Mail is running. Sweep it again within a few seconds to add it.")
+        XCTAssertEqual(DustSweep.resistanceNote(name: "Quarry", level: nil, isRunning: false),
+                       "Quarry has no known last-opened date. Sweep it again within a few seconds to add it.")
+        XCTAssertEqual(DustSweep.resistanceNote(name: "Inkwell", level: 0, isRunning: false),
+                       "Inkwell was opened in the last month. Sweep it again within a few seconds to add it.")
+    }
+
+    func testManifestTallyCountsWhatMovesAndWhatStays() {
+        XCTAssertEqual(UprootManifest.tally(moving: 1, staying: 0), "1 item moves")
+        XCTAssertEqual(UprootManifest.tally(moving: 3, staying: 1), "3 items move and 1 stays")
+        XCTAssertEqual(UprootManifest.tally(moving: 3, staying: 7), "3 items move and 7 stay")
+    }
+
     func testDustNoiseIsDeterministicAndInRange() {
         var first = DustNoise(seed: 42)
         var second = DustNoise(seed: 42)

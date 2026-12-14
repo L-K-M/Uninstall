@@ -41,7 +41,12 @@ final class UprootStage {
     private(set) var isAnimating = false
     private(set) var isDragging = false
     /// A one-line explanation shown under the soil: why a pull was refused, or what to try.
-    private(set) var message: String?
+    /// VoiceOver hears it too, since it answers something you just did.
+    private(set) var message: String? {
+        didSet {
+            if let message, message != oldValue { AccessibilityNotification.Announcement(message).post() }
+        }
+    }
     var hoveredRootID: String?
 
     // MARK: Simulation (redrawn by the timeline, not observed)
@@ -73,6 +78,8 @@ final class UprootStage {
     @ObservationIgnored private var placedIcon = false
 
     private static let carryLimit: CGFloat = 10
+    /// Seconds the lifted icon bobs before it hangs still.
+    private static let bobSettle: Double = 4
 
     private func clock() -> Double { ProcessInfo.processInfo.systemUptime }
 
@@ -491,7 +498,10 @@ final class UprootStage {
         case .resting, .straining:
             target = dragTarget ?? layout.restIconCenter
         case .lifted:
-            target = dragTarget ?? CGPoint(x: layout.liftedIconCenter.x, y: layout.liftedIconCenter.y + bob)
+            // The bob settles a few seconds after the lift, so a manifest left open
+            // doesn't redraw the whole bed on every frame.
+            let settling = CGFloat(max(0, 1 - (now - liftedAt) / Self.bobSettle))
+            target = dragTarget ?? CGPoint(x: layout.liftedIconCenter.x, y: layout.liftedIconCenter.y + bob * settling)
         case .departing:
             target = reduceMotion ? layout.liftedIconCenter : CGPoint(x: layout.binMouth.x, y: layout.binMouth.y - 6 + bob)
             scale = reduceMotion ? 1 : 0.42
@@ -638,7 +648,7 @@ final class UprootStage {
         guard !isDragging, particles.isEmpty, shakeStart == nil else { return false }
         switch phase {
         case .straining, .departing, .swallowing: return false
-        case .lifted where !reduceMotion: return false
+        case .lifted where !reduceMotion && now - liftedAt < Self.bobSettle: return false
         default: break
         }
         guard icon.isSettled(0.3), iconScale.isSettled(0.002), iconAlpha.isSettled(0.002),

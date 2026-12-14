@@ -15,7 +15,7 @@ Select an app to see it planted above its related files. Each file in your Libra
 
 Choose **View → as Forgotten Wall** (**⌘2**) to see every app as a tile sized by its footprint and dusted by the time since it was last opened. Dust starts after a month and is thickest at two years. An app with no known last-opened date shows a question mark instead, and a running app is always clean. Hover over a tile to wipe a streak through the dust and read when it was last opened.
 
-Hold **Option** and drag across the wall to sweep dusty apps into the pan. An app opened within the last month resists until you sweep it again. You can also select a tile and press **Space**, or **⌘-click** it. The pan holds the same batch selection as the list’s checkboxes: choose **Review** to see every path before anything moves. Search, the filter and every sort apply to the wall as well. **⌘1** returns to the list.
+Hold **Option** and drag across the wall to sweep dusty apps into the pan. An app opened within the last month, running now, or with no known date resists the first pass: sweep it again within a few seconds to add it. You can also select a tile and press **Space**, or **⌘-click** it. The pan holds the same batch selection as the list’s checkboxes: choose **Review** to see every path before anything moves. Search, the filter and every sort apply to the wall as well. **⌘1** returns to the list.
 
 ## Run locally
 
