@@ -467,6 +467,9 @@ final class UprootStage {
             let resized = self.layout.map { $0.size != layout.size } ?? true
             self.layout = layout
             if resized { pebbles = nil }
+            // The icon's targets move with the layout. A paused timeline would draw
+            // this one frame and leave the icon where the old layout put it.
+            if !isAnimating { Task { [weak self] in self?.wake() } }
         }
         var dt = now - lastStep
         lastStep = now

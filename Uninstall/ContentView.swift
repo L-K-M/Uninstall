@@ -372,6 +372,7 @@ struct ContentView: View {
             },
             review: { model.prepareSelectedRemoval(relatedIDs: checkedFiles) },
             empty: {
+                guard model.removingName == nil else { return }
                 model.clearCheckedApps()
                 panOrder.removeAll()
                 SoundBoard.shared.play(.tick, volume: 0.5)
@@ -404,6 +405,7 @@ struct ContentView: View {
                                           sizeBucket: UprootStage.sizeBucket($0.footprint?.totalBytes ?? 0)) },
             title: "\(rows.count) \(rows.count == 1 ? "app" : "apps") · \(size)",
             canReview: model.canReviewRemoval,
+            canEmpty: model.removingName == nil,
             tipping: model.removingName == nil ? [] : panRemovalIDs)
     }
 
@@ -543,11 +545,12 @@ struct ContentView: View {
 
     /// The bed while an app is on its way to the Trash, and the hole it leaves behind.
     private func departedPane(_ departed: DepartedSubject) -> some View {
-        let name = departed.subject.app.name
+        // The hole stays after its app has gone, so a later removal (a batch from
+        // the pan, say) can run under it. Name whatever is moving now.
         let busy: String? = if let quitting = model.quittingForRemoval {
             "Asking \(quitting) to quit…"
-        } else if model.removingName != nil {
-            "Moving \(name) to the Trash…"
+        } else if let removing = model.removingName {
+            "Moving \(removing) to the Trash…"
         } else {
             nil
         }

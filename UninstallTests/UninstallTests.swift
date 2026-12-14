@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 @testable import Uninstall
 import XCTest
 
@@ -1427,6 +1429,35 @@ final class RootBedTests: XCTestCase {
         // The drag that lifted the app can't also drop it into the bin.
         XCTAssertEqual(UprootStage.release(pointer: mouth, icon: mouth, layout: layout, liftedDuringDrag: true), .float)
         XCTAssertEqual(UprootStage.release(pointer: mouth, icon: mouth, layout: layout, liftedDuringDrag: false), .depart)
+    }
+
+    @MainActor
+    func testSettledBedWakesWhenItsLayoutChanges() async throws {
+        // No related files, so no root in the soil moves on a resize: only the
+        // layout change itself can wake the paused timeline to move the icon.
+        let bed = subject([])
+        let stage = UprootStage()
+        stage.present(bed.app.id)
+        let palette = SoilPalette(.light, contrast: .standard)
+        let icon = NSImage(size: NSSize(width: 64, height: 64))
+        func draw(width: CGFloat) {
+            let layout = RootBedLayout(width: width, minHeight: 300, roots: bed.roots)
+            let canvas = Canvas { context, _ in
+                stage.render(into: &context, subject: bed, layout: layout, image: icon, palette: palette,
+                             hovered: nil, reduceMotion: false)
+            }
+            _ = ImageRenderer(content: canvas.frame(width: layout.size.width, height: layout.size.height)).cgImage
+        }
+
+        for _ in 0..<50 where stage.isAnimating {
+            draw(width: 380)
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(stage.isAnimating, "the planted icon should settle and pause the timeline")
+
+        draw(width: 520)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(stage.isAnimating, "a wider bed moves the icon, so the timeline must run again")
     }
 
     func testSynthesizedEffectsAreDeterministicAndDoNotClip() {

@@ -52,6 +52,8 @@ struct DustPanSummary: Equatable {
     /// "6 apps · 23.4 GB".
     let title: String
     let canReview: Bool
+    /// False while any removal runs: the pan can't change until it ends.
+    let canEmpty: Bool
     /// Apps on their way from the pan to the Trash.
     let tipping: Set<String>
 }
@@ -254,6 +256,12 @@ struct DustWallView<Menu: View>: View {
     private func refuse(_ model: DustTileModel) {
         bounce(model.id, .refuse)
         SoundBoard.shared.play(.thud, volume: 0.35)
+        // A stroke across several macOS apps explains the first one only, as
+        // resistance does, so VoiceOver isn't handed one announcement per tile.
+        if broom.isSweeping {
+            guard !broom.explainedRefusal else { return }
+            broom.explainedRefusal = true
+        }
         readout.show("\(model.name) is part of macOS and stays.")
     }
 
@@ -752,6 +760,7 @@ final class BroomBoard {
     /// The drag started without Option: it isn't a sweep, and says so once.
     @ObservationIgnored var declined = false
     @ObservationIgnored var explainedResistance = false
+    @ObservationIgnored var explainedRefusal = false
     @ObservationIgnored private(set) var direction = CGVector(dx: 1, dy: 0)
     @ObservationIgnored private var sweep = DustSweep()
     @ObservationIgnored private var collected: Set<String> = []
@@ -766,6 +775,7 @@ final class BroomBoard {
     func begin(at point: CGPoint, now: Double) {
         isSweeping = true
         explainedResistance = false
+        explainedRefusal = false
         collected = []
         strokes.append([DustTrailPoint(point: point, time: now, startsSegment: true)])
         lastSwish = now
@@ -1033,7 +1043,7 @@ struct DustPan: View {
             if !summary.items.isEmpty {
                 Button("Empty", action: empty)
                     .help("Take every app out of the pan")
-                    .disabled(tipping)
+                    .disabled(!summary.canEmpty)
                 Button("Review…", action: review)
                     .buttonStyle(.borderedProminent)
                     .help("Review every path before anything moves to the Trash")
