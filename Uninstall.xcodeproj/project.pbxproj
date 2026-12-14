@@ -20,6 +20,10 @@
 		BF1A39281A6F4075B887D0A1 /* AIAppResearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B235AE0443C40BAB18A1211 /* AIAppResearch.swift */; };
 		4475DB5731314548915F22F2 /* AIResearchKeychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0859FBBE237640D2AABBAFE1 /* AIResearchKeychain.swift */; };
 		4C69DE83C5144FF2A231DF83 /* AIResearchSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = F03E4C8900904FC0BA9062C7 /* AIResearchSettings.swift */; };
+		B7A1C0DE0000000000000A01 /* RootBedLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE0000000000000B01 /* RootBedLayout.swift */; };
+		B7A1C0DE0000000000000A02 /* UprootStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE0000000000000B02 /* UprootStage.swift */; };
+		B7A1C0DE0000000000000A03 /* UprootBed.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE0000000000000B03 /* UprootBed.swift */; };
+		B7A1C0DE0000000000000A04 /* SoundBoard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE0000000000000B04 /* SoundBoard.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -48,6 +52,10 @@
 		8B235AE0443C40BAB18A1211 /* AIAppResearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIAppResearch.swift; sourceTree = "<group>"; };
 		0859FBBE237640D2AABBAFE1 /* AIResearchKeychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIResearchKeychain.swift; sourceTree = "<group>"; };
 		F03E4C8900904FC0BA9062C7 /* AIResearchSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIResearchSettings.swift; sourceTree = "<group>"; };
+		B7A1C0DE0000000000000B01 /* RootBedLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootBedLayout.swift; sourceTree = "<group>"; };
+		B7A1C0DE0000000000000B02 /* UprootStage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UprootStage.swift; sourceTree = "<group>"; };
+		B7A1C0DE0000000000000B03 /* UprootBed.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UprootBed.swift; sourceTree = "<group>"; };
+		B7A1C0DE0000000000000B04 /* SoundBoard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoundBoard.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -91,6 +99,10 @@
 				8C72D0733EA128F70B54DD8D /* AppScanner.swift */,
 				FB3E0248A76CC1BDEAEF34CD /* ContentView.swift */,
 				379F339D3CDFEAAADAD71E38 /* UninstallApp.swift */,
+				B7A1C0DE0000000000000B01 /* RootBedLayout.swift */,
+				B7A1C0DE0000000000000B02 /* UprootStage.swift */,
+				B7A1C0DE0000000000000B03 /* UprootBed.swift */,
+				B7A1C0DE0000000000000B04 /* SoundBoard.swift */,
 				A7C1000000000000000000A1 /* Assets.xcassets */,
 			);
 			path = Uninstall;
@@ -207,6 +219,10 @@
 				893123AD4D84273C7C546005 /* AppScanner.swift in Sources */,
 				7B51B10174A0255297119BE6 /* ContentView.swift in Sources */,
 				02E0E92CAECAFF739F0D356A /* UninstallApp.swift in Sources */,
+				B7A1C0DE0000000000000A01 /* RootBedLayout.swift in Sources */,
+				B7A1C0DE0000000000000A02 /* UprootStage.swift in Sources */,
+				B7A1C0DE0000000000000A03 /* UprootBed.swift in Sources */,
+				B7A1C0DE0000000000000A04 /* SoundBoard.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -1241,3 +1241,160 @@ final class UninstallTests: XCTestCase {
         return Int64(try XCTUnwrap(values.fileAllocatedSize))
     }
 }
+
+/// The Uproot bed's pure layer: how related files map to strata, what the bed
+/// shows as chosen, and where everything is placed.
+final class RootBedTests: XCTestCase {
+    private let library = URL(fileURLWithPath: "/Users/test/Library", isDirectory: true)
+    private let identifier = "dev.example.Editor"
+
+    private func item(_ path: String, _ category: RelatedCategory, bytes: Int64 = 4_096,
+                      complete: Bool = true, verified: Bool = true, needsScan: Bool = false,
+                      unreadableChildren: Bool = false) -> RelatedItem {
+        var usage = DiskUsage(bytes: bytes, isComplete: complete)
+        usage.hasOnlyUnreadableChildren = unreadableChildren
+        return RelatedItem(url: library.appendingPathComponent(path), category: category,
+                           identity: verified ? FileIdentity(stat()) : nil, usage: usage, needsContainerScan: needsScan)
+    }
+
+    private func app(protected: Bool = false) -> InstalledApp {
+        InstalledApp(id: "/Applications/Editor.app", url: URL(fileURLWithPath: "/Applications/Editor.app"), name: "Editor",
+                     bundleIdentifier: identifier, identity: FileIdentity(stat()), lastOpened: nil,
+                     isProtected: protected, vendorUninstaller: nil)
+    }
+
+    private func subject(_ items: [RelatedItem], selection: RelatedSelection? = nil, discovery: Bool = true,
+                         copies: Bool = false, protected: Bool = false) -> RootBedSubject {
+        let footprint = AppFootprint(bundle: DiskUsage(bytes: 1_000_000, isComplete: true), relatedItems: items,
+                                     relatedInventoryComplete: true)
+        let rules = selection ?? RelatedSelection(allowsRelatedRemoval: discovery && !copies && !protected, items: items)
+        return RootBedSubject.make(app: app(protected: protected), footprint: footprint, selection: rules,
+                                   hasCompleteDiscovery: discovery, hasOtherInstallations: copies, isRunning: false)
+    }
+
+    func testStrataOrderRelatedFilesFromRebuildableToPersonal() {
+        XCTAssertEqual(Stratum(.cache), .regenerates)
+        XCTAssertEqual(Stratum(.logs), .regenerates)
+        XCTAssertEqual(Stratum(.diagnostics), .regenerates)
+        XCTAssertEqual(Stratum(.preferences), .settings)
+        XCTAssertEqual(Stratum(.savedState), .settings)
+        XCTAssertEqual(Stratum(.launchAgent), .integrations)
+        XCTAssertEqual(Stratum(.support), .personal)
+        XCTAssertEqual(Stratum(.webData), .personal)
+        XCTAssertEqual(Stratum(.container), .personal)
+        // Every default-selected category sits in the shallowest stratum.
+        for category in RelatedCategory.allCases where category.selectedByDefault {
+            XCTAssertEqual(Stratum(category), .regenerates, "\(category)")
+        }
+        XCTAssertEqual(Stratum.allCases.sorted(), [.regenerates, .settings, .integrations, .personal])
+    }
+
+    func testSubjectChoosesExactlyWhatTheRemovalSelectionChooses() {
+        let cache = item("Caches/\(identifier)", .cache)
+        let support = item("Application Support/\(identifier)", .support)
+        let partial = item("Logs/\(identifier)", .logs, complete: false, unreadableChildren: true)
+        let container = item("Containers/\(identifier)", .container, complete: false, verified: false, needsScan: true)
+        let unverified = item("Preferences/\(identifier).plist", .preferences, verified: false)
+        let items = [cache, support, partial, container, unverified]
+        let rules = RelatedSelection(allowsRelatedRemoval: true, items: items).selecting(support)
+        let bed = subject(items, selection: rules)
+
+        XCTAssertNil(bed.lock)
+        XCTAssertEqual(Set(bed.chosenRoots.map(\.id)), rules.selectedIDs)
+        XCTAssertEqual(Set(bed.chosenRoots.map(\.id)), [cache.id, support.id])
+        let availability = Dictionary(uniqueKeysWithValues: bed.roots.map { ($0.id, $0.availability) })
+        XCTAssertEqual(availability[cache.id], .selectable)
+        XCTAssertEqual(availability[partial.id], .explicitOnly)
+        XCTAssertEqual(availability[container.id], .unmeasured)
+        XCTAssertEqual(availability[unverified.id], .unavailable)
+    }
+
+    func testSubjectLocksEveryRootWhenRelatedRemovalIsNotAllowed() {
+        let items = [item("Caches/\(identifier)", .cache)]
+        XCTAssertEqual(subject(items, protected: true).lock, .protectedApp)
+        XCTAssertEqual(subject(items, copies: true).lock, .sharedWithCopy)
+        XCTAssertEqual(subject(items, discovery: false).lock, .discoveryIncomplete)
+        for bed in [subject(items, copies: true), subject(items, discovery: false)] {
+            XCTAssertTrue(bed.roots.allSatisfy { $0.availability == .locked && !$0.chosen })
+        }
+        XCTAssertTrue(subject([]).isMeasured)
+    }
+
+    func testLabelsTellRootsOfTheSameCategoryApart() {
+        let items = [item("HTTPStorages/\(identifier)", .webData),
+                     item("HTTPStorages/\(identifier).binarycookies", .webData),
+                     item("Cookies/\(identifier).binarycookies", .webData),
+                     item("WebKit/\(identifier)", .webData),
+                     item("Caches/\(identifier)", .cache)]
+        let labels = RootBedSubject.labels(for: items)
+        XCTAssertEqual(labels[items[0].id], "HTTPStorages")
+        XCTAssertEqual(labels[items[1].id], "HTTPStorages cookies")
+        XCTAssertEqual(labels[items[2].id], "Cookies")
+        XCTAssertEqual(labels[items[3].id], "WebKit")
+        XCTAssertEqual(labels[items[4].id], "Cache")
+        XCTAssertEqual(Set(labels.values).count, labels.count)
+    }
+
+    func testLayoutPlacesEveryRootInsideItsStratumAndThePane() {
+        var items: [RelatedItem] = []
+        for index in 0..<7 { items.append(item("WebKit/\(identifier)-\(index)", .webData, bytes: Int64(index + 1) * 10_000)) }
+        items.append(item("Caches/\(identifier)", .cache, bytes: 300_000_000))
+        items.append(item("Preferences/\(identifier).plist", .preferences))
+        let bed = subject(items)
+        let layout = RootBedLayout(width: 380, minHeight: 300, roots: bed.roots)
+
+        XCTAssertEqual(layout.tips.count, items.count)
+        XCTAssertEqual(layout.bands.map(\.stratum), Stratum.allCases)
+        for root in bed.roots {
+            let tip = try! XCTUnwrap(layout.tips[root.id])
+            let band = try! XCTUnwrap(layout.bands.first { $0.stratum == root.stratum })
+            XCTAssertGreaterThan(tip.point.y, band.top, root.label)
+            XCTAssertLessThan(tip.tagCenter.y + RootBedLayout.tagSize.height / 2, band.bottom + 1, root.label)
+            XCTAssertGreaterThanOrEqual(tip.tagCenter.x - RootBedLayout.tagSize.width / 2, RootBedLayout.margin - 0.5)
+            XCTAssertLessThanOrEqual(tip.tagCenter.x + RootBedLayout.tagSize.width / 2, layout.size.width - RootBedLayout.margin + 0.5)
+        }
+        // Bands stack without gaps under the ground line.
+        XCTAssertEqual(layout.bands.first?.top, layout.groundY)
+        for (upper, lower) in zip(layout.bands, layout.bands.dropFirst()) { XCTAssertEqual(upper.bottom, lower.top) }
+        // Roots pop shallow to deep.
+        let orders = bed.roots.sorted { layout.tips[$0.id]!.popOrder < layout.tips[$1.id]!.popOrder }.map(\.stratum)
+        XCTAssertEqual(orders, orders.sorted())
+        // The icon lifts upward from a resting place on the ground.
+        XCTAssertLessThan(layout.liftedIconCenter.y, layout.restIconCenter.y)
+        XCTAssertLessThan(layout.restIconCenter.y, layout.groundY)
+    }
+
+    func testLayoutGivesSpareHeightToTheDeepestStratum() {
+        let bed = subject([item("Caches/\(identifier)", .cache)])
+        let compact = RootBedLayout(width: 380, minHeight: 0, roots: bed.roots)
+        let tall = RootBedLayout(width: 380, minHeight: compact.size.height + 200, roots: bed.roots)
+        XCTAssertEqual(tall.size.height, compact.size.height + 200, accuracy: 0.5)
+        XCTAssertEqual(tall.bands.last!.height, compact.bands.last!.height + 200, accuracy: 0.5)
+        XCTAssertEqual(tall.bands.dropLast().map(\.height), compact.bands.dropLast().map(\.height))
+        XCTAssertEqual(tall.tips, compact.tips)
+    }
+
+    func testCenterOutOrderAndThickness() {
+        XCTAssertEqual(RootBedLayout.centerOutOrder(0), [])
+        XCTAssertEqual(RootBedLayout.centerOutOrder(1), [0])
+        XCTAssertEqual(RootBedLayout.centerOutOrder(4), [1, 0, 2, 3])
+        XCTAssertEqual(RootBedLayout.centerOutOrder(5), [2, 1, 3, 0, 4])
+        XCTAssertEqual(RootBedLayout.thickness(bytes: 0), 1.5)
+        XCTAssertEqual(RootBedLayout.thickness(bytes: 10_000), 1.5)
+        XCTAssertEqual(RootBedLayout.thickness(bytes: 1_000_000_000), 11, accuracy: 0.01)
+        XCTAssertEqual(RootBedLayout.thickness(bytes: 50_000_000_000), 11)
+        XCTAssertLessThan(RootBedLayout.thickness(bytes: 1_000_000), RootBedLayout.thickness(bytes: 100_000_000))
+        XCTAssertEqual(RootBedLayout.stableHash("abc"), RootBedLayout.stableHash("abc"))
+    }
+
+    func testSynthesizedEffectsAreDeterministicAndDoNotClip() {
+        let effects: [SoundBoard.Effect] = [.grip, .pop(0), .pop(4), .snip, .thud, .swallow, .settle, .tick]
+        for effect in effects {
+            let samples = SoundBoard.render(effect, sampleRate: 44_100)
+            XCTAssertFalse(samples.isEmpty, "\(effect)")
+            XCTAssertLessThan(samples.map(abs).max() ?? 1, 1, "\(effect)")
+            XCTAssertEqual(samples, SoundBoard.render(effect, sampleRate: 44_100), "\(effect)")
+            XCTAssertLessThan(Double(samples.count) / 44_100, 0.5, "\(effect)")
+        }
+    }
+}
