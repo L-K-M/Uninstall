@@ -67,26 +67,20 @@ struct ContentView: View {
             .frame(minWidth: 440, idealWidth: 550)
 
             VStack(spacing: 0) {
-                if let receipt = model.receipt {
+                // The receipt waits until the app has dropped into the bin, so the
+                // pane doesn't shift under it mid-flight.
+                if let receipt = model.receipt, !stage.isInFlight {
                     receiptCard(for: receipt)
+                        .transition(.opacity)
                     Divider()
                 }
                 if !model.checkedApps.isEmpty || model.tableSelection.count > 1 {
                     removalSelectionControls
                     Divider()
                 }
-                if let departed = stage.departed, stage.phase != .gone || model.selectedRow == nil {
-                    departedPane(departed)
-                } else if let row = model.selectedRow {
-                    details(for: row)
-                } else {
-                    if model.tableSelection.count <= 1 {
-                        ContentUnavailableView("Select an App", systemImage: "macwindow",
-                                               description: Text("Review its storage and choose what to remove."))
-                    }
-                    Spacer(minLength: 0)
-                }
+                detailPane
             }
+            .animation(.easeOut(duration: 0.22), value: model.receipt != nil && !stage.isInFlight)
             .frame(minWidth: 320, idealWidth: 380, maxHeight: .infinity, alignment: .top)
         }
         .frame(minWidth: 770, minHeight: 470)
@@ -125,7 +119,7 @@ struct ContentView: View {
         }
         .task { model.start() }
         .modifier(UprootSync(model: model, stage: stage, moveToTrash: moveToTrashAction,
-                             subject: { bedSubject(for: $0) }))
+                             searchFocused: $searchFocused))
         .onChange(of: model.hasCompleteDiscovery) { _, complete in
             if !complete { partialApprovalsByApp.removeAll() }
         }
@@ -169,9 +163,7 @@ struct ContentView: View {
         .sheet(item: Binding(
             get: { model.pendingPlan.flatMap { $0.app.id == bedAppID ? nil : $0 } },
             set: { plan in
-                if plan == nil, let pending = model.pendingPlan, pending.app.id != bedAppID {
-                    model.pendingPlan = nil
-                }
+                if plan == nil, bedAppID == nil { model.pendingPlan = nil }
             })) { plan in
             RemovalReview(plan: plan, willQuitRunningApps: model.isRunning(plan.app),
                           cancel: { model.pendingPlan = nil },
@@ -236,6 +228,9 @@ struct ContentView: View {
             set: { ids in
                 let hidden = model.tableSelection.subtracting(rows.map(\.id))
                 model.tableSelection = ids.union(hidden)
+                // Choosing an app in the list moves focus out of the search field, as a
+                // click in a Finder or Mail list does, so ⌘⌫ and Return act on the app.
+                searchFocused = false
             }
         )
         return Table(rows, selection: selection, sortOrder: tableSortOrder) {
@@ -379,6 +374,28 @@ struct ContentView: View {
         .padding(14)
     }
 
+    /// The departing app while it is on its way out (and the hole it leaves until
+    /// another app is chosen), otherwise the selected app.
+    @ViewBuilder
+    private var detailPane: some View {
+        if let departed = shownDeparture {
+            departedPane(departed)
+        } else if let row = model.selectedRow {
+            details(for: row)
+        } else {
+            if model.tableSelection.count <= 1 {
+                ContentUnavailableView("Select an App", systemImage: "macwindow",
+                                       description: Text("Review its storage and choose what to remove."))
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var shownDeparture: DepartedSubject? {
+        guard let departed = stage.departed else { return nil }
+        return stage.phase != .gone || model.selectedRow == nil ? departed : nil
+    }
+
     private func details(for row: AppRow) -> some View {
         let plan = model.pendingPlan.flatMap { $0.app.id == row.id ? $0 : nil }
         return VStack(spacing: 0) {
@@ -387,10 +404,13 @@ struct ContentView: View {
                 .padding(.top, 12)
                 .padding(.bottom, 10)
             Divider()
-            RootBedView(subject: bedSubject(for: row), icon: IconCache.icon(for: row.app.url), plan: plan,
+            RootBedView(subject: bedSubject(for: row), icon: IconCache.icon(for: row.app.url),
+                        plan: stage.phase == .lifted ? plan : nil,
                         busyText: nil, showsHint: !hasPulled, returnEnabled: !searchFocused,
                         stage: stage, actions: bedActions(for: row))
-            if plan == nil {
+                // A new app is a new bed: any drag in progress on the old one ends with it.
+                .id(row.id)
+            if plan == nil || stage.phase != .lifted {
                 Divider()
                 controls(for: row)
                     .padding(14)
@@ -423,13 +443,16 @@ struct ContentView: View {
 
     // MARK: Uproot
 
-    /// The app the bed is showing, if any. Its plan is reviewed in the bed, not in a sheet.
+    /// The app whose plan the bed is reviewing. Only a lifted bed owns a plan; any
+    /// other single-app plan (from the batch controls) uses the review sheet.
     private var bedAppID: String? {
-        stage.departed == nil ? model.selectedRow?.id : nil
+        stage.phase == .lifted && stage.departed == nil ? model.selectedRow?.id : nil
     }
 
     private var moveToTrashAction: MoveToTrashAction? {
-        guard !searchFocused, stage.phase == .resting, stage.departed == nil, model.pendingPlan == nil,
+        // In a search field with text, ⌘⌫ deletes to the start of the line, so the
+        // command steps aside. An empty field has nothing to delete.
+        guard !searchFocused || search.isEmpty, stage.phase == .resting, stage.departed == nil, model.pendingPlan == nil,
               model.pendingBatch == nil, !showingHistory, let row = model.selectedRow else { return nil }
         return MoveToTrashAction { triggerUproot(row) }
     }
@@ -473,6 +496,7 @@ struct ContentView: View {
                 if model.pendingPlan?.app.id == row.id { model.pendingPlan = nil }
             },
             toggle: { root in toggleRoot(root, in: row) },
+            setMoving: { root, moving in setRoot(root, moving: moving, in: row) },
             scanContainers: { scan(includingContainers: true) },
             selectAll: {
                 selectAll(row.footprint?.relatedItems ?? [], in: row)
@@ -492,8 +516,12 @@ struct ContentView: View {
     }
 
     private func toggleRoot(_ root: BedRoot, in row: AppRow) {
+        setRoot(root, moving: !selection(for: row).selectedIDs.contains(root.id), in: row)
+    }
+
+    private func setRoot(_ root: BedRoot, moving: Bool, in row: AppRow) {
         let current = selection(for: row)
-        let updated = current.selectedIDs.contains(root.id) ? current.deselecting(root.item) : current.selecting(root.item)
+        let updated = moving ? current.selecting(root.item) : current.deselecting(root.item)
         checkedByApp[row.id] = updated.checked
         uncheckedByApp[row.id] = updated.unchecked
         partialApprovalsByApp[row.id] = updated.partialApprovals
@@ -676,12 +704,9 @@ struct ContentView: View {
     private func controls(for row: AppRow) -> some View {
         let blocked = row.app.isProtected || !model.canReviewRemoval || stage.phase != .resting
 
+        // The bed above already explains locks and running apps, so the footer
+        // carries only the total and the actions.
         return VStack(alignment: .leading, spacing: 8) {
-            if let chip = statusChips(for: row).first(where: { $0.action == nil }) {
-                Text(chip.explanation)
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Selected to remove")
@@ -1091,13 +1116,12 @@ private struct TrashHistoryView: View {
 
 
 /// Keeps the Uproot bed in step with the model: a new selection puts any lifted
-/// app back, a finished removal tells the bed whether the app actually left, and
-/// a plan made elsewhere for the selected app lifts it too.
+/// app back, and a finished removal tells the bed whether the app actually left.
 private struct UprootSync: ViewModifier {
     let model: AppModel
     let stage: UprootStage
     let moveToTrash: MoveToTrashAction?
-    let subject: (AppRow) -> RootBedSubject
+    let searchFocused: FocusState<Bool>.Binding
 
     func body(content: Content) -> some View {
         content
@@ -1108,14 +1132,17 @@ private struct UprootSync: ViewModifier {
                 }
                 stage.present(new)
             }
-            .onChange(of: model.removingName) { old, new in
-                guard old != nil, new == nil, let departed = stage.departed else { return }
-                stage.removalFinished(appRemoved: !model.rows.contains { $0.id == departed.subject.app.id })
+            // Watch the combined condition, not `removingName` alone: a removal that
+            // starts and fails within one frame never shows a change of name.
+            .onChange(of: stage.phase == .departing && model.removingName == nil) { _, finished in
+                guard finished, let departed = stage.departed else { return }
+                let stillPresent = departed.movedRootIDs.filter { AppScanner.fileIdentity(at: URL(fileURLWithPath: $0)) != nil }
+                stage.removalFinished(appRemoved: !model.rows.contains { $0.id == departed.subject.app.id },
+                                      stillPresent: Set(stillPresent))
             }
-            .onChange(of: model.pendingPlan?.id) { _, _ in
-                guard let plan = model.pendingPlan, let row = model.selectedRow, plan.app.id == row.id,
-                      stage.phase == .resting else { return }
-                stage.adopt(Set(plan.relatedItems.map(\.id)), subject: subject(row))
+            .onChange(of: stage.phase == .lifted) { _, lifted in
+                // Return confirms the manifest; it must not be swallowed by the search field.
+                if lifted { searchFocused.wrappedValue = false }
             }
             .onChange(of: stage.phase) { _, phase in
                 // The selection may have changed while an app was on its way out.

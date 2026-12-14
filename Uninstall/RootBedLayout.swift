@@ -130,6 +130,17 @@ struct RootBedSubject {
                     isMeasured: footprint != nil, lock: lock, isRunning: isRunning)
     }
 
+    /// Category names short enough for a root's label; the full path is one hover away.
+    static func shortTitle(_ category: RelatedCategory) -> String {
+        switch category {
+        case .support: "App Support"
+        case .scripts: "App Scripts"
+        case .container: "Container"
+        case .preferencePane: "Settings Pane"
+        default: category.rawValue
+        }
+    }
+
     /// Short names that tell roots of the same category apart: four "Website Data"
     /// roots become "HTTPStorages", "HTTPStorages cookies", "Cookies" and "WebKit".
     static func labels(for items: [RelatedItem]) -> [String: String] {
@@ -137,7 +148,7 @@ struct RootBedSubject {
         var labels: [String: String] = [:]
         for item in items {
             guard counts[item.category, default: 0] > 1 else {
-                labels[item.id] = item.category.rawValue
+                labels[item.id] = shortTitle(item.category)
                 continue
             }
             let parent = item.url.deletingLastPathComponent().lastPathComponent
@@ -163,7 +174,10 @@ struct RootBedLayout: Equatable {
     struct Tip: Equatable {
         /// Where the root ends in the soil.
         let point: CGPoint
-        /// Center of the root's label, just below the tip.
+        /// The x of the vertical lane the root descends in: just left of its tip,
+        /// in the gap between columns, so it never crosses another root's label.
+        let laneX: CGFloat
+        /// Center of the root's label, to the right of the tip.
         let tagCenter: CGPoint
         let stratum: Stratum
         /// Shallow-to-deep, then largest-first: the order roots pop out.
@@ -173,8 +187,11 @@ struct RootBedLayout: Equatable {
     static let airHeight: CGFloat = 132
     static let iconSize: CGFloat = 64
     static let tagSize = CGSize(width: 104, height: 34)
-    static let rowHeight: CGFloat = 60
-    static let bandHeader: CGFloat = 24
+    static let rowHeight: CGFloat = 50
+    static let bandHeader: CGFloat = 26
+    /// Room left of each tip for the lane that deeper roots run down.
+    static let laneInset: CGFloat = 14
+    static let columnSpacing: CGFloat = 124
     static let emptyBandHeight: CGFloat = 30
     static let margin: CGFloat = 12
     static let readoutHeight: CGFloat = 30
@@ -194,7 +211,13 @@ struct RootBedLayout: Equatable {
     init(width: CGFloat, minHeight: CGFloat, roots: [BedRoot]) {
         let width = max(width, 240)
         let groundY = Self.airHeight
-        let columns = max(1, Int((width - 2 * Self.margin) / (Self.tagSize.width + 6)))
+        // Columns share one grid across strata. A tip sits at a column's left edge with
+        // its label to the right; roots descend in the lane left of the tip.
+        let span = width - 2 * Self.margin - Self.laneInset - Self.tagSize.width - 6
+        let columns = max(1, 1 + Int(span / Self.columnSpacing))
+        let spacing = columns > 1 ? span / CGFloat(columns - 1) : 0
+        let columnX = (0..<columns).map { Self.margin + Self.laneInset + CGFloat($0) * spacing }
+        let columnOrder = Self.centerOutOrder(columns)
 
         var bands: [Band] = []
         var tips: [String: Tip] = [:]
@@ -207,22 +230,19 @@ struct RootBedLayout: Equatable {
                 .sorted { $0.bytes != $1.bytes ? $0.bytes > $1.bytes : $0.id < $1.id }
             let rows = (members.count + columns - 1) / columns
             let height = members.isEmpty ? Self.emptyBandHeight
-                : Self.bandHeader + CGFloat(rows) * Self.rowHeight + 4
+                : Self.bandHeader + CGFloat(rows) * Self.rowHeight + 2
             bands.append(Band(stratum: stratum, top: top, height: height))
 
             for row in 0..<rows {
                 let slice = Array(members[(row * columns)..<min(members.count, (row + 1) * columns)])
-                let spacing = (width - 2 * Self.margin) / CGFloat(slice.count)
-                let slots = Self.centerOutOrder(slice.count)
                 for (rank, root) in slice.enumerated() {
-                    let slot = slots[rank]
-                    let jitter = Self.jitter(root.id)
-                    let x = Self.margin + spacing * (CGFloat(slot) + 0.5) + jitter.x
-                    let y = top + Self.bandHeader + CGFloat(row) * Self.rowHeight + 8 + jitter.y
-                    let half = Self.tagSize.width / 2
-                    let tagX = min(max(x, Self.margin + half), width - Self.margin - half)
-                    tips[root.id] = Tip(point: CGPoint(x: x, y: y),
-                                        tagCenter: CGPoint(x: tagX, y: y + 8 + Self.tagSize.height / 2),
+                    let x = columnX[columnOrder[rank]]
+                    let y = top + Self.bandHeader + CGFloat(row) * Self.rowHeight + Self.tagSize.height / 2
+                        + Self.jitter(root.id).y
+                    // Deeper roots run a little further left, so they pass beside the
+                    // shallower tips in their column instead of through them.
+                    tips[root.id] = Tip(point: CGPoint(x: x, y: y), laneX: x - 2 - CGFloat(stratum.rawValue) * 2.5,
+                                        tagCenter: CGPoint(x: x + 6 + Self.tagSize.width / 2, y: y),
                                         stratum: stratum, popOrder: popOrder)
                     popOrder += 1
                 }
@@ -265,7 +285,7 @@ struct RootBedLayout: Equatable {
     /// A small, stable offset per root so the tips don't sit on a ruled grid.
     static func jitter(_ id: String) -> CGPoint {
         let hash = stableHash(id)
-        return CGPoint(x: CGFloat(Int(hash % 11)) - 5, y: CGFloat(Int((hash / 11) % 7)) - 3)
+        return CGPoint(x: CGFloat(Int(hash % 11)) - 5, y: CGFloat(Int((hash / 11) % 5)) - 2)
     }
 
     /// FNV-1a. `Hasher` is seeded per process, and the bed must look the same every launch.

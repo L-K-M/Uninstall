@@ -8,13 +8,15 @@ struct RootBedActions {
     var confirm: () -> Bool
     var cancel: () -> Void
     var toggle: (BedRoot) -> Void
+    /// Sets whether a root moves, from the manifest's checkboxes.
+    var setMoving: (BedRoot, Bool) -> Void
     var scanContainers: () -> Void
     var selectAll: () -> Void
     var selectDefaults: () -> Void
     var selectNone: () -> Void
 
     static var inert: Self {
-        Self(uproot: { .refused("") }, confirm: { false }, cancel: {}, toggle: { _ in },
+        Self(uproot: { .refused("") }, confirm: { false }, cancel: {}, toggle: { _ in }, setMoving: { _, _ in },
              scanContainers: {}, selectAll: {}, selectDefaults: {}, selectNone: {})
     }
 }
@@ -45,22 +47,16 @@ struct RootBedView: View {
         GeometryReader { proxy in
             let layout = RootBedLayout(width: proxy.size.width, minHeight: proxy.size.height, roots: subject.roots)
             let palette = SoilPalette(colorScheme, contrast: contrast)
+            // One ScrollView at every height: lifting hides the footer and changes the
+            // pane's height, and swapping views then would drop the drag in progress.
+            // Only a short window with many roots scrolls. Lifting scrolls back to
+            // the top so the app and the manifest line up.
             ScrollViewReader { scroller in
                 ScrollView(.vertical) {
-                    ZStack(alignment: .topLeading) {
-                        Color.clear.frame(width: 1, height: 1).id("bedTop")
-                        canvas(layout: layout, palette: palette)
-                        strataLabels(layout: layout)
-                        airZone(layout: layout)
-                        tags(layout: layout, palette: palette)
-                        binHandle(layout: layout)
-                        iconHandle(layout: layout)
-                        readout(layout: layout)
-                    }
-                    .frame(width: layout.size.width, height: layout.size.height)
-                    .coordinateSpace(name: "bed")
+                    bed(layout: layout, palette: palette)
                 }
-                .scrollDisabled(layout.size.height <= proxy.size.height + 1 || !inSoil)
+                .scrollDisabled(!(inSoil || phase == .gone) || layout.size.height <= proxy.size.height + 1)
+                .scrollBounceBehavior(.basedOnSize)
                 .onChange(of: phase) { _, newPhase in
                     if newPhase != .resting { scroller.scrollTo("bedTop", anchor: .top) }
                 }
@@ -68,7 +64,7 @@ struct RootBedView: View {
             .overlay(alignment: .top) {
                 if let plan, phase == .lifted {
                     UprootManifest(subject: subject, plan: plan, returnEnabled: returnEnabled,
-                                   toggle: actions.toggle,
+                                   setMoving: actions.setMoving,
                                    keep: {
                                        actions.cancel()
                                        stage.replant()
@@ -84,6 +80,21 @@ struct RootBedView: View {
         .onDisappear { releaseCursor() }
     }
 
+    private func bed(layout: RootBedLayout, palette: SoilPalette) -> some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear.frame(width: 1, height: 1).id("bedTop")
+            canvas(layout: layout, palette: palette)
+            strataLabels(layout: layout)
+            airZone(layout: layout)
+            tags(layout: layout, palette: palette)
+            binHandle(layout: layout)
+            iconHandle(layout: layout)
+            readout(layout: layout)
+        }
+        .frame(width: layout.size.width, height: layout.size.height)
+        .coordinateSpace(name: "bed")
+    }
+
     // MARK: Canvas
 
     private func canvas(layout: RootBedLayout, palette: SoilPalette) -> some View {
@@ -91,8 +102,12 @@ struct RootBedView: View {
         let hovered = stage.hoveredRootID
         let animating = stage.isAnimating
         let reduceMotion = reduceMotion
-        return TimelineView(.animation(minimumInterval: nil, paused: !animating)) { _ in
+        return TimelineView(.animation(minimumInterval: nil, paused: !animating)) { timeline in
+            // A Canvas redraws only when its inputs change. The simulation lives in
+            // the stage, so the frame date is the input that changes on every tick.
+            let frame = timeline.date
             Canvas { context, _ in
+                _ = frame
                 stage.render(into: &context, subject: subject, layout: layout, image: icon, palette: palette,
                              hovered: hovered, reduceMotion: reduceMotion)
             }
@@ -122,8 +137,11 @@ struct RootBedView: View {
             }
             .lineLimit(1)
             .foregroundStyle(Color.white.opacity(0.92))
-            .shadow(color: .black.opacity(0.35), radius: 1, y: 0.5)
-            .offset(x: RootBedLayout.margin, y: band.top + 6)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color(.sRGB, red: 0.08, green: 0.06, blue: 0.05,
+                                             opacity: contrast == .increased ? 0.7 : 0.42)))
+            .offset(x: RootBedLayout.margin - 6, y: band.top + 4)
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
         }
@@ -194,6 +212,8 @@ struct RootBedView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                // Dim only what can never be changed here, not everything mid-gesture.
+                .disabled(!(root.availability.isChoosable || root.availability == .unmeasured) || !inSoil)
                 .onHover { inside in
                     if inside {
                         stage.hoveredRootID = root.id
@@ -296,10 +316,21 @@ struct RootBedView: View {
             .accessibilityElement()
             .accessibilityLabel(subject.app.name)
             .accessibilityValue("App bundle, \(subject.bundleUsage.map(diskSize) ?? "measuring")")
-            .accessibilityHint(phase == .lifted ? "Lifted for review." : "Drag up, or use Review Removal, to see what moves to the Trash.")
-            .accessibilityAction(named: "Review Removal") {
-                stage.autoUproot(subject: subject, uproot: actions.uproot)
+            .accessibilityHint(iconHint)
+            .accessibilityActions {
+                if phase == .resting {
+                    Button("Review Removal") { stage.autoUproot(subject: subject, uproot: actions.uproot) }
+                }
             }
+    }
+
+    private var iconHint: String {
+        switch phase {
+        case .resting, .straining: "Drag up, or use Review Removal, to see what moves to the Trash."
+        case .lifted: "Lifted for review. Use the list below to move it to the Trash or keep it."
+        case .departing: "Moving to the Trash."
+        case .swallowing, .gone: "Moved to the Trash."
+        }
     }
 
     private func releaseCursor() {
@@ -320,9 +351,12 @@ struct RootBedView: View {
             .position(x: layout.binFrame.midX, y: layout.binFrame.midY - 6)
             .accessibilityElement()
             .accessibilityLabel("Trash")
+            .accessibilityHint("Moves the app and the files listed as moving to the Trash.")
             .accessibilityHidden(phase != .lifted)
             .accessibilityAddTraits(.isButton)
-            .accessibilityAction { if phase == .lifted { stage.depart(subject: subject, icon: icon, confirm: actions.confirm) } }
+            .accessibilityAction(named: "Move to Trash") {
+                if phase == .lifted { stage.depart(subject: subject, icon: icon, confirm: actions.confirm) }
+            }
     }
 
     // MARK: Readout
@@ -366,7 +400,8 @@ struct RootBedView: View {
         }
         let moving = subject.chosenRoots.count
         let total = subject.roots.count
-        return "\(total) related \(total == 1 ? "item" : "items") · \(moving) \(moving == 1 ? "moves" : "move") with the app"
+        if total == 1 { return moving == 1 ? "1 related item, moving with the app" : "1 related item, staying" }
+        return "\(moving) of \(total) related items \(moving == 1 ? "moves" : "move") with the app"
     }
 }
 
@@ -420,7 +455,7 @@ private struct RootTag: View {
         .frame(maxWidth: RootBedLayout.tagSize.width, alignment: .leading)
         .foregroundStyle(Color.white.opacity(moving ? 0.97 : 0.85))
         .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .fill(Color(.sRGB, red: 0.08, green: 0.06, blue: 0.05, opacity: hovered ? 0.82 : 0.66)))
+            .fill(Color(.sRGB, red: 0.08, green: 0.06, blue: 0.05, opacity: hovered ? 0.88 : 0.76)))
         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
             .strokeBorder(Color.white.opacity(moving ? 0.75 : 0.35),
                           style: StrokeStyle(lineWidth: hovered ? 1.5 : 1, dash: moving ? [] : [3, 2.5])))
@@ -444,15 +479,20 @@ struct UprootManifest: View {
     let subject: RootBedSubject
     let plan: RemovalPlan
     let returnEnabled: Bool
-    let toggle: (BedRoot) -> Void
+    let setMoving: (BedRoot, Bool) -> Void
     let keep: () -> Void
     let confirm: () -> Void
 
+    /// Row order, fixed when the manifest opens: what moved at the lift first, then
+    /// the rest. Ticking a box never moves its row out from under the pointer, so a
+    /// second click on the same spot undoes the first.
+    @State private var order: [String] = []
+
     var body: some View {
         let movingIDs = Set(plan.relatedItems.map(\.id))
-        let moving = subject.roots.filter { movingIDs.contains($0.id) }
-        let staying = subject.roots.filter { !movingIDs.contains($0.id) }
+        let rows = ordered(movingIDs: movingIDs)
         let count = plan.relatedItems.count + 1
+        let staying = subject.roots.count - plan.relatedItems.count
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -464,7 +504,7 @@ struct UprootManifest: View {
                     .font(.headline)
                     .monospacedDigit()
             }
-            Text("\(count) \(count == 1 ? "item moves" : "items move"). Space stays in use until you empty the Trash.")
+            Text("\(count) \(count == 1 ? "item moves" : "items move")\(staying > 0 ? " and \(staying) \(staying == 1 ? "stays" : "stay")" : ""). The space is freed when you empty the Trash.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if subject.isRunning {
@@ -472,23 +512,17 @@ struct UprootManifest: View {
                     .font(.caption)
             }
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 7) {
-                    appRow
-                    ForEach(moving) { row($0, moving: true) }
-                    if !staying.isEmpty {
-                        Text("Stays where it is")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 4)
-                            .accessibilityAddTraits(.isHeader)
-                        ForEach(staying) { row($0, moving: false) }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            let list = VStack(alignment: .leading, spacing: 7) {
+                appRow
+                ForEach(rows) { row($0, moving: movingIDs.contains($0.id)) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            ViewThatFits(in: .vertical) {
+                list
+                ScrollView { list }
             }
 
-            if !moving.isEmpty {
+            if !movingIDs.isEmpty {
                 Text("Related files are matched by bundle ID. Copies outside the scanned folders may share them.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -508,6 +542,25 @@ struct UprootManifest: View {
         .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
         .padding(.horizontal, 10)
         .padding(.bottom, 10)
+        .onAppear { order = ordered(movingIDs: movingIDs).map(\.id) }
+    }
+
+    private func ordered(movingIDs: Set<String>) -> [BedRoot] {
+        let rank = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+        // Before the first appearance (and for roots a rescan adds later), sort as the
+        // bed does: chosen first, then shallow to deep, largest first.
+        return subject.roots.sorted { left, right in
+            switch (rank[left.id], rank[right.id]) {
+            case let (l?, r?): return l < r
+            case (.some, nil): return true
+            case (nil, .some): return false
+            case (nil, nil): break
+            }
+            let leftMoving = movingIDs.contains(left.id)
+            if leftMoving != movingIDs.contains(right.id) { return leftMoving }
+            if left.stratum != right.stratum { return left.stratum < right.stratum }
+            return left.bytes != right.bytes ? left.bytes > right.bytes : left.id < right.id
+        }
     }
 
     private var appRow: some View {
@@ -531,7 +584,7 @@ struct UprootManifest: View {
     private func row(_ root: BedRoot, moving: Bool) -> some View {
         HStack(alignment: .top, spacing: 8) {
             if root.availability.isChoosable {
-                Toggle(isOn: Binding(get: { moving }, set: { _ in toggle(root) })) { EmptyView() }
+                Toggle(isOn: Binding(get: { moving }, set: { setMoving(root, $0) })) { EmptyView() }
                     .toggleStyle(.checkbox)
                     .labelsHidden()
                     .accessibilityLabel("Move \(root.label)")
@@ -553,8 +606,13 @@ struct UprootManifest: View {
                 }
             }
             Spacer(minLength: 6)
-            Text(root.item.needsContainerScan ? "Not measured" : diskSize(root.item.usage))
-                .font(.caption).monospacedDigit()
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(root.item.needsContainerScan ? "Not measured" : diskSize(root.item.usage))
+                    .font(.caption).monospacedDigit()
+                if !moving {
+                    Text("Stays").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
         }
         .opacity(moving ? 1 : 0.78)
     }

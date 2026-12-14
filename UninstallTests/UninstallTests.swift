@@ -1246,7 +1246,7 @@ final class UninstallTests: XCTestCase {
 /// shows as chosen, and where everything is placed.
 final class RootBedTests: XCTestCase {
     private let library = URL(fileURLWithPath: "/Users/test/Library", isDirectory: true)
-    private let identifier = "dev.example.Editor"
+    private let identifier = "ch.lkmc.Uninstall.Editor"
 
     private func item(_ path: String, _ category: RelatedCategory, bytes: Int64 = 4_096,
                       complete: Bool = true, verified: Bool = true, needsScan: Bool = false,
@@ -1353,6 +1353,15 @@ final class RootBedTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(tip.tagCenter.x - RootBedLayout.tagSize.width / 2, RootBedLayout.margin - 0.5)
             XCTAssertLessThanOrEqual(tip.tagCenter.x + RootBedLayout.tagSize.width / 2, layout.size.width - RootBedLayout.margin + 0.5)
         }
+        // A root runs down a lane between label columns, so it never crosses the label
+        // of a shallower root.
+        for root in bed.roots {
+            let lane = layout.tips[root.id]!.laneX
+            for other in bed.roots where other.stratum < root.stratum {
+                let tag = layout.tips[other.id]!.tagCenter.x
+                XCTAssertFalse(abs(lane - tag) < RootBedLayout.tagSize.width / 2, "\(root.label) crosses \(other.label)")
+            }
+        }
         // Bands stack without gaps under the ground line.
         XCTAssertEqual(layout.bands.first?.top, layout.groundY)
         for (upper, lower) in zip(layout.bands, layout.bands.dropFirst()) { XCTAssertEqual(upper.bottom, lower.top) }
@@ -1385,6 +1394,20 @@ final class RootBedTests: XCTestCase {
         XCTAssertEqual(RootBedLayout.thickness(bytes: 50_000_000_000), 11)
         XCTAssertLessThan(RootBedLayout.thickness(bytes: 1_000_000), RootBedLayout.thickness(bytes: 100_000_000))
         XCTAssertEqual(RootBedLayout.stableHash("abc"), RootBedLayout.stableHash("abc"))
+    }
+
+    @MainActor
+    func testPullGetsHeavierWithWhatComesAlongWithinOneSwipe() {
+        let alone = subject([])
+        let small = subject([item("Caches/\(identifier)", .cache, bytes: 2_000_000)])
+        let heavy = subject([item("Caches/\(identifier)", .cache, bytes: 250_000_000)])
+        let huge = subject([item("Caches/\(identifier)", .cache, bytes: 80_000_000_000)])
+
+        XCTAssertEqual(UprootStage.uprootThreshold(alone), 52)
+        XCTAssertLessThan(UprootStage.uprootThreshold(small), UprootStage.uprootThreshold(heavy))
+        XCTAssertLessThanOrEqual(UprootStage.uprootThreshold(heavy), 72)
+        // Past a gigabyte the pull stops growing, so the gesture always fits one trackpad swipe.
+        XCTAssertEqual(UprootStage.uprootThreshold(huge), 72)
     }
 
     func testSynthesizedEffectsAreDeterministicAndDoNotClip() {

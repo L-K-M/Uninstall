@@ -60,6 +60,10 @@ final class UprootStage {
     @ObservationIgnored private var dragTarget: CGPoint?
     @ObservationIgnored private var dragBase: CGPoint = .zero
     @ObservationIgnored private var refusedThisDrag = false
+    /// The drag that lifts an app can't also drop it in the bin: confirming always
+    /// takes a second, deliberate act after the manifest has appeared.
+    @ObservationIgnored private var liftedDuringDrag = false
+    @ObservationIgnored private var liftedAt: Double = 0
     @ObservationIgnored private var layout: RootBedLayout?
     @ObservationIgnored private var reduceMotion = false
     @ObservationIgnored private var settleRequested = false
@@ -76,7 +80,7 @@ final class UprootStage {
     /// the caller has already cancelled its plan.
     func present(_ id: String?) {
         guard id != subjectID || phase == .gone else { return }
-        if phase == .departing || phase == .swallowing { return }
+        if isInFlight { return }
         subjectID = id
         resetSimulation()
         phase = .resting
@@ -103,6 +107,9 @@ final class UprootStage {
         binWobble = DampedValue(0)
     }
 
+    /// The app is on its way into the bin and the removal may not have reported yet.
+    var isInFlight: Bool { phase == .departing || phase == .swallowing }
+
     private func wake() {
         if !isAnimating { isAnimating = true }
     }
@@ -124,6 +131,7 @@ final class UprootStage {
         if !isDragging {
             isDragging = true
             refusedThisDrag = false
+            liftedDuringDrag = false
             if phase == .resting {
                 phase = .straining
                 message = nil
@@ -176,7 +184,7 @@ final class UprootStage {
             dragTarget = CGPoint(x: min(max(target.x, bounds.minX), bounds.maxX),
                                  y: min(max(target.y, bounds.minY), layout.groundY + Self.carryLimit))
             let distance = hypot(icon.point.x - layout.binMouth.x, icon.point.y - layout.binMouth.y)
-            lid.target = distance < 120 ? Double(1 - distance / 120) : 0
+            lid.target = !liftedDuringDrag && distance < 120 ? Double(1 - distance / 120) : 0
 
         default:
             break
@@ -198,7 +206,7 @@ final class UprootStage {
 
         case .lifted:
             let point = icon.point
-            if hypot(point.x - layout.binMouth.x, point.y - layout.binMouth.y) < 54 {
+            if !liftedDuringDrag, hypot(point.x - layout.binMouth.x, point.y - layout.binMouth.y) < 54 {
                 depart(subject: subject, icon: image, confirm: confirm)
             } else if point.y > layout.restIconCenter.y - 30, abs(point.x - layout.restIconCenter.x) < 70 {
                 cancel()
@@ -229,13 +237,6 @@ final class UprootStage {
         }
     }
 
-    /// A plan for this app made elsewhere (the batch controls): lift it the same way.
-    func adopt(_ ids: Set<String>, subject: RootBedSubject) {
-        guard phase == .resting, layout != nil else { return }
-        SoundBoard.shared.warmUp()
-        give(ids, subject: subject, at: clock(), dragging: false)
-    }
-
     /// The plan changed while lifted (the user ticked a file in the manifest).
     func planChanged(_ ids: Set<String>) {
         guard phase == .lifted else { return }
@@ -251,6 +252,7 @@ final class UprootStage {
             snip(id, at: now)
         }
         outIDs = ids
+        spreadHangs(ids.sorted { (layout?.tips[$0]?.popOrder ?? 0) < (layout?.tips[$1]?.popOrder ?? 0) })
         wake()
     }
 
@@ -281,13 +283,20 @@ final class UprootStage {
         if !confirm() { spitBack() }
     }
 
-    /// Called once the model reports the removal finished.
-    func removalFinished(appRemoved: Bool) {
+    /// Called once the model reports the removal finished. `stillPresent` lists
+    /// chosen items that are still at their original paths, so the aftermath shows
+    /// them in the soil rather than claiming they left.
+    func removalFinished(appRemoved: Bool, stillPresent: Set<String> = []) {
         guard phase == .departing else { return }
         wake()
         guard appRemoved else {
             spitBack()
             return
+        }
+        if let departed, !stillPresent.isEmpty {
+            self.departed = DepartedSubject(subject: departed.subject, icon: departed.icon,
+                                            movedRootIDs: departed.movedRootIDs.subtracting(stillPresent))
+            for id in stillPresent { sendHome(id) }
         }
         phase = .swallowing
         SoundBoard.shared.play(.swallow)
@@ -314,6 +323,8 @@ final class UprootStage {
         strain = 0
         message = nil
         hoveredRootID = nil
+        liftedDuringDrag = dragging
+        liftedAt = now
 
         let staying = subject.roots.filter { !ids.contains($0.id) }
         for (index, root) in staying.enumerated() where motions[root.id]?.attach.target == 1 {
@@ -322,6 +333,7 @@ final class UprootStage {
         let leaving = subject.roots.filter { ids.contains($0.id) }
             .sorted { (layout.tips[$0.id]?.popOrder ?? 0) < (layout.tips[$1.id]?.popOrder ?? 0) }
         // The whole cascade fits a fixed budget, so fifteen roots don't take twice as long as five.
+        spreadHangs(leaving.map(\.id))
         let start = dragging ? 0.02 : 0.05
         let interval = min(dragging ? 0.045 : 0.03, (dragging ? 0.4 : 0.16) / Double(max(leaving.count, 1)))
         for (index, root) in leaving.enumerated() {
@@ -333,6 +345,16 @@ final class UprootStage {
         spawnGrains(at: CGPoint(x: layout.restIconCenter.x, y: layout.groundY + 1), stratum: .regenerates,
                     count: 16, spread: 1)
         wake()
+    }
+
+    /// Fans the roots that come out evenly under the icon, shallowest on the left.
+    private func spreadHangs(_ ids: [String]) {
+        let count = ids.count
+        let width = min(70, CGFloat(count) * 15)
+        for (index, id) in ids.enumerated() {
+            let offset = count > 1 ? (CGFloat(index) / CGFloat(count - 1) - 0.5) * width : 0
+            motions[id]?.hang.dx = offset
+        }
     }
 
     private func refuse(_ reason: String) {
@@ -477,13 +499,21 @@ final class UprootStage {
                 iconScale.snap()
                 iconAlpha.approach(alpha, rate: 5 * h)
             } else {
-                let stiffness: Double = isDragging ? (carrying ? 900 : 700) : (phase == .departing ? 220 : 260)
-                icon.step(h, stiffness: stiffness, damping: isDragging ? 0.9 : 0.62)
+                // Right after the soil gives, the icon leaps to the pointer on a looser
+                // spring, so the release of tension is felt; then it tracks tightly.
+                let leaping = carrying && now - liftedAt < 0.22
+                let stiffness: Double = isDragging ? (leaping ? 420 : carrying ? 900 : 700) : (phase == .departing ? 220 : 260)
+                icon.step(h, stiffness: stiffness, damping: isDragging && !leaping ? 0.9 : 0.62)
                 iconScale.step(h, stiffness: 260, damping: 0.8)
                 iconAlpha.step(h, stiffness: 300, damping: 1)
             }
-            lid.step(h, stiffness: 420, damping: 0.55)
-            binWobble.step(h, stiffness: 300, damping: 0.25)
+            if reduceMotion {
+                lid.snap()
+                binWobble.snap()
+            } else {
+                lid.step(h, stiffness: 420, damping: 0.55)
+                binWobble.step(h, stiffness: 300, damping: 0.25)
+            }
 
             let anchor = anchorPoint(layout) ?? layout.restIconCenter
             for id in motions.keys {
@@ -587,6 +617,7 @@ final class UprootStage {
               lid.isSettled(0.002), binWobble.isSettled(0.002) else { return false }
         return motions.values.allSatisfy { motion in
             motion.popAt == nil && motion.snipAt == nil && now - motion.growStart > 0.32
+                && (!motion.isOut || now - (motion.poppedAt ?? 0) > 1.4)
                 && motion.tip.isSettled(0.3) && motion.attach.isSettled(0.002)
                 && motion.outness.isSettled(0.002) && motion.chosen.isSettled(0.002)
         }
@@ -638,6 +669,10 @@ final class UprootStage {
     }
 
     private func shakeOffset() -> CGFloat {
+        // In the last fifth of the pull the app trembles, so you can feel the soil about to give.
+        if phase == .straining, strain > 0.8, !reduceMotion {
+            return CGFloat(sin(clock() * 2 * .pi * 22) * (strain - 0.8) * 7)
+        }
         guard let start = shakeStart else { return 0 }
         let t = clock() - start
         guard t > 0, t < 0.38 else { return 0 }
@@ -758,11 +793,11 @@ final class UprootStage {
     }
 
     private func drawConcrete(_ context: inout GraphicsContext, layout: RootBedLayout, palette: SoilPalette) {
-        let rect = CGRect(x: layout.restIconCenter.x - 66, y: layout.groundY - 1, width: 132, height: 22)
+        let rect = CGRect(x: layout.restIconCenter.x - 50, y: layout.groundY - 5, width: 100, height: 11)
         let slab = Path(roundedRect: rect, cornerRadius: 2)
         context.fill(slab, with: .color(palette.concrete.color))
         var noise = PebbleNoise(seed: 0xC0C0)
-        for _ in 0..<70 {
+        for _ in 0..<40 {
             let point = CGPoint(x: rect.minX + noise.unit() * rect.width, y: rect.minY + 2 + noise.unit() * (rect.height - 4))
             let size = 0.6 + noise.unit() * 1.2
             context.fill(Path(ellipseIn: CGRect(x: point.x, y: point.y, width: size, height: size)),
@@ -784,50 +819,67 @@ final class UprootStage {
 
         let end = motion.tip.point
         let attach = CGFloat(motion.attach.value)
-        // Where a root's upper end rests once it has snapped loose: just under the ground, near the hole.
-        let loose = CGPoint(x: layout.restIconCenter.x + (tip.point.x - layout.restIconCenter.x) * 0.2,
-                            y: layout.groundY + 12 + (tip.point.y - layout.groundY) * 0.08)
+        // Once snapped loose, a root's upper end drops back to the top of its own lane:
+        // a cut root left standing in the soil.
+        let loose = CGPoint(x: tip.laneX - CGFloat(tip.stratum.rawValue) * 1.2,
+                            y: min(tip.point.y - 10, layout.groundY + 30 + CGFloat(tip.stratum.rawValue) * 2.5))
         let spreadX = max(-9, min(9, (end.x - anchor.x) * 0.06))
         let attached = CGPoint(x: anchor.x + spreadX, y: anchor.y)
         let start = CGPoint(x: loose.x + (attached.x - loose.x) * attach, y: loose.y + (attached.y - loose.y) * attach)
 
-        // Control points: a root that curls into the soil, pulled taut under strain,
-        // blended toward a hanging curve once it is out.
-        var c1 = CGPoint(x: start.x + (end.x - start.x) * 0.1, y: start.y + (end.y - start.y) * 0.55 + 6)
-        var c2 = CGPoint(x: end.x - (end.x - start.x) * 0.3, y: end.y - (end.y - start.y) * 0.3)
-        if phase == .straining, root.chosen {
-            let taut = CGFloat(strain) * 0.8
-            c1 = c1.lerp(start.lerp(end, 0.33), taut)
-            c2 = c2.lerp(start.lerp(end, 0.66), taut)
+        // In the soil a root sweeps sideways just under the surface, runs down its lane
+        // between the label columns and hooks into its tip. Under strain it pulls taut;
+        // once out it blends toward a hanging curve.
+        let depth = CGFloat(tip.stratum.rawValue)
+        let lane = CGPoint(x: tip.laneX, y: min(end.y - 8, layout.groundY + 23 + depth * 2.5))
+        var path = Self.sample(start, CGPoint(x: start.x, y: start.y + 14),
+                               CGPoint(x: lane.x, y: lane.y - 12), lane, count: 10)
+        let wander = Double(RootBedLayout.stableHash(root.id) % 628) / 100
+        let descent = Self.sample(lane, CGPoint(x: lane.x, y: lane.y + (end.y - lane.y) * 0.75),
+                                  CGPoint(x: lane.x + (end.x - lane.x) * 0.2, y: end.y - 5), end, count: 16)
+        path += descent.enumerated().dropFirst().map { index, point in
+            // A slight wander down the lane, fading out before the tip.
+            let fade = CGFloat(min(1, Double(descent.count - 1 - index) / 4))
+            return CGPoint(x: point.x + 1.6 * fade * CGFloat(sin(Double(point.y) / 15 + wander)), y: point.y)
+        }
+        if phase == .straining, root.chosen, motion.attach.value > 0.5 {
+            let taut = CGFloat(strain) * 0.75
+            path = path.enumerated().map { index, point in
+                point.lerp(start.lerp(end, CGFloat(index) / CGFloat(path.count - 1)), taut)
+            }
         }
         let outness = CGFloat(motion.outness.value)
-        if outness > 0 {
+        if outness > 0.001 {
             let drop = max(8, end.y - start.y)
-            let h1 = CGPoint(x: start.x + (end.x - start.x) * 0.15, y: start.y + drop * 0.6)
-            let h2 = CGPoint(x: end.x + (start.x - end.x) * 0.1, y: end.y - max(6, drop * 0.25))
-            c1 = c1.lerp(h1, outness)
-            c2 = c2.lerp(h2, outness)
+            let hanging = Self.sample(start, CGPoint(x: start.x + (end.x - start.x) * 0.15, y: start.y + drop * 0.6),
+                                      CGPoint(x: end.x + (start.x - end.x) * 0.1, y: end.y - max(6, drop * 0.25)), end,
+                                      count: path.count)
+            path = zip(path, hanging).map { $0.lerp($1, outness) }
         }
 
         let chosen = motion.chosen.value
         let scale = motion.isOut ? CGFloat(iconScale.value) : 1
         let base = RootBedLayout.thickness(bytes: root.bytes) * (hovered ? 1.2 : 1) * scale
         let tipWidth = max(1, base * 0.32)
-        let points = Self.sample(start, c1, c2, end, upTo: eased)
+        let points = Array(path.prefix(max(2, Int((Double(path.count) * eased).rounded(.up)))))
 
         let locked = root.availability == .locked || root.availability == .unavailable || root.availability == .unmeasured
         if chosen >= 0.5, !locked {
             let fill = palette.stay.mixed(with: palette.ivory, chosen)
-            context.fill(Self.taper(points, from: base, to: tipWidth), with: .color(fill.color))
+            let body = Self.taper(points, from: base, to: tipWidth)
+            context.fill(body, with: .color(fill.color))
+            // A thin darker skin keeps the root's edge against white air in the light appearance.
+            context.stroke(body, with: .color(palette.rind.color), lineWidth: 0.8)
             // A thin highlight along one side reads as a round root lit from above.
             let highlight = Self.offset(points, by: base * 0.22, from: base, to: tipWidth)
             context.stroke(Self.polyline(highlight), with: .color(Color.white.opacity(0.35)), lineWidth: 0.7)
             if base > 3.5 { drawRootlets(&context, points: points, width: base, color: fill, id: root.id) }
         } else {
+            // Roots that stay are quieter than the ones that move: thinner, dashed, dimmer.
             let color = locked ? palette.stone : palette.stay.mixed(with: palette.ivory, chosen * 0.6)
-            let width = max(1.2, base * 0.55) + (palette.highContrast ? 0.6 : 0)
-            context.stroke(Self.polyline(points), with: .color(color.withAlpha(palette.highContrast ? 1 : 0.9).color),
-                           style: StrokeStyle(lineWidth: width, lineCap: .round, dash: [4, 3.5]))
+            let width = max(1.1, base * 0.4) + (palette.highContrast ? 0.6 : 0)
+            context.stroke(Self.polyline(points), with: .color(color.withAlpha(palette.highContrast ? 1 : 0.7).color),
+                           style: StrokeStyle(lineWidth: width, lineCap: .round, dash: [3.5, 3.5]))
         }
 
         guard eased > 0.98, let last = points.last else { return }
@@ -1018,10 +1070,9 @@ final class UprootStage {
 
     // MARK: Geometry helpers
 
-    static func sample(_ p0: CGPoint, _ c1: CGPoint, _ c2: CGPoint, _ p3: CGPoint, upTo limit: Double) -> [CGPoint] {
-        let count = 22
-        return (0...count).map { index in
-            let t = CGFloat(index) / CGFloat(count) * CGFloat(limit)
+    static func sample(_ p0: CGPoint, _ c1: CGPoint, _ c2: CGPoint, _ p3: CGPoint, count: Int) -> [CGPoint] {
+        (0..<count).map { index in
+            let t = CGFloat(index) / CGFloat(max(count - 1, 1))
             let u = 1 - t
             let a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t
             return CGPoint(x: a * p0.x + b * c1.x + c * c2.x + d * p3.x, y: a * p0.y + b * c1.y + c * c2.y + d * p3.y)
@@ -1070,9 +1121,9 @@ final class UprootStage {
         return min(1, max(0, log10(Double(bytes)) - 4) / 5)
     }
 
-    /// Pointer travel before the soil gives: 56 pt for an app alone, up to 84 pt for a heavy one.
+    /// Pointer travel before the soil gives: 52 pt for an app alone, up to 72 pt for a heavy one.
     static func uprootThreshold(_ subject: RootBedSubject) -> CGFloat {
-        CGFloat(56 + 28 * weight(subject))
+        CGFloat(52 + 20 * weight(subject))
     }
 
     static func sizeBucket(_ bytes: Int64) -> Int {
@@ -1262,6 +1313,8 @@ struct SoilPalette {
     let bands: [RGBA]
     let groundEdge: RGBA
     let ivory: RGBA
+    /// The skin around an ivory root.
+    let rind: RGBA
     let stay: RGBA
     let stone: RGBA
     let concrete: RGBA
@@ -1276,6 +1329,7 @@ struct SoilPalette {
         ivory = RGBA(0xFBF3E1)
         if scheme == .dark {
             bands = [RGBA(0x54463B), RGBA(0x483B31), RGBA(0x3B3028), RGBA(0x2D241E)]
+            rind = RGBA(0x2D241E).withAlpha(0.7)
             groundEdge = highContrast ? RGBA(0xD9C7AE) : RGBA(0x8A7865)
             stay = highContrast ? RGBA(0xC9B49C) : RGBA(0xA08C78)
             stone = RGBA(0x7D776F)
@@ -1284,6 +1338,7 @@ struct SoilPalette {
             binEdge = RGBA(0xAEB3BA)
         } else {
             bands = [RGBA(0x85715E), RGBA(0x74614F), RGBA(0x5F4E40), RGBA(0x4A3C31)]
+            rind = RGBA(0x8C7560)
             groundEdge = highContrast ? RGBA(0x3A2E25) : RGBA(0xC4B39D)
             stay = highContrast ? RGBA(0x1F1712) : RGBA(0x3A2E25)
             stone = RGBA(0xA9A298)
