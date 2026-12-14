@@ -1,8 +1,9 @@
 import AVFoundation
 import Foundation
 
-/// Short sound effects for the Uproot bed, synthesized in code so they can be
-/// pitched to each root's size and ship without audio assets or licenses.
+/// Short sound effects for the Uproot bed and the Forgotten wall, synthesized in
+/// code so they can be pitched to each root's or tile's size and ship without
+/// audio assets or licenses.
 ///
 /// Effects follow the system's "Play user interface sound effects" setting and
 /// the app's own View → Sound Effects toggle. The engine starts on first use and
@@ -27,6 +28,14 @@ final class SoundBoard {
         case settle
         /// A root being chosen or released.
         case tick
+        /// A broom stroke across the Forgotten wall.
+        case sweep
+        /// A tile dropping into the pan. 0 is a chip, 4 a slab.
+        case land(Int)
+        /// A recently used app resisting the broom.
+        case nudge
+        /// A launched app shaking off its dust.
+        case shakeOff
     }
 
     private let sampleRate = 44_100.0
@@ -193,6 +202,47 @@ final class SoundBoard {
 
         case .tick:
             return samples(0.035) { t in sin(2 * .pi * 1_800 * t) * exp(-t * 240) * 0.22 }
+
+        case .sweep:
+            // Bristles on a hard surface: band-passed noise that swells and fades.
+            var low = 0.0
+            var band = 0.0
+            return samples(0.22) { t in
+                low += (random.next() - low) * 0.55
+                band += (low - band) * 0.25
+                let swell = sin(.pi * min(t / 0.22, 1))
+                return (low - band) * swell * swell * 0.5
+            }
+
+        case .land(let size):
+            // A small, dry click; bigger apps land lower.
+            let pitches = [3_100.0, 2_600, 2_150, 1_750, 1_400]
+            let base = pitches[min(max(size, 0), pitches.count - 1)]
+            return samples(0.06) { t in
+                (sin(2 * .pi * base * t) * exp(-t * 170) * 0.5
+                    + sin(2 * .pi * base * 1.53 * t) * exp(-t * 260) * 0.25
+                    + random.next() * exp(-t * 600) * 0.25) * 0.5
+            }
+
+        case .nudge:
+            return samples(0.09) { t in
+                (sin(2 * .pi * 210 * t) * envelope(t, attack: 700, decay: 55) * 0.6
+                    + random.next() * exp(-t * 300) * 0.1) * 0.5
+            }
+
+        case .shakeOff:
+            // Dust shaken loose: a soft, airy patter.
+            let grains = (0..<18).map { _ in (random.unit() * 0.3, 0.3 + random.unit() * 0.7) }
+            var air = 0.0
+            return samples(0.42) { t in
+                let noise = random.next()
+                air += (noise - air) * 0.6
+                let patter = grains.reduce(0.0) { sum, grain in
+                    let local = t - grain.0
+                    return local < 0 ? sum : sum + grain.1 * exp(-local * 120)
+                }
+                return (noise - air) * (patter * 0.25 + 0.12 * exp(-t * 6)) * 0.5
+            }
         }
     }
 }

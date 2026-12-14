@@ -24,6 +24,8 @@
 		B7A1C0DE0000000000000A02 /* UprootStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE0000000000000B02 /* UprootStage.swift */; };
 		B7A1C0DE0000000000000A03 /* UprootBed.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE0000000000000B03 /* UprootBed.swift */; };
 		B7A1C0DE0000000000000A04 /* SoundBoard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE0000000000000B04 /* SoundBoard.swift */; };
+		B7A1C0DE0000000000000A05 /* DustWall.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE0000000000000B05 /* DustWall.swift */; };
+		B7A1C0DE0000000000000A06 /* DustWallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE0000000000000B06 /* DustWallView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -56,6 +58,8 @@
 		B7A1C0DE0000000000000B02 /* UprootStage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UprootStage.swift; sourceTree = "<group>"; };
 		B7A1C0DE0000000000000B03 /* UprootBed.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UprootBed.swift; sourceTree = "<group>"; };
 		B7A1C0DE0000000000000B04 /* SoundBoard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoundBoard.swift; sourceTree = "<group>"; };
+		B7A1C0DE0000000000000B05 /* DustWall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DustWall.swift; sourceTree = "<group>"; };
+		B7A1C0DE0000000000000B06 /* DustWallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DustWallView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -103,6 +107,8 @@
 				B7A1C0DE0000000000000B02 /* UprootStage.swift */,
 				B7A1C0DE0000000000000B03 /* UprootBed.swift */,
 				B7A1C0DE0000000000000B04 /* SoundBoard.swift */,
+				B7A1C0DE0000000000000B05 /* DustWall.swift */,
+				B7A1C0DE0000000000000B06 /* DustWallView.swift */,
 				A7C1000000000000000000A1 /* Assets.xcassets */,
 			);
 			path = Uninstall;
@@ -223,6 +229,8 @@
 				B7A1C0DE0000000000000A02 /* UprootStage.swift in Sources */,
 				B7A1C0DE0000000000000A03 /* UprootBed.swift in Sources */,
 				B7A1C0DE0000000000000A04 /* SoundBoard.swift in Sources */,
+				B7A1C0DE0000000000000A05 /* DustWall.swift in Sources */,
+				B7A1C0DE0000000000000A06 /* DustWallView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

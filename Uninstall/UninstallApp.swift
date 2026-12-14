@@ -26,6 +26,7 @@ struct UninstallApp: App {
         .windowResizability(.contentMinSize)
         .commands {
             UprootCommands()
+            LensCommands()
             CommandGroup(replacing: .appInfo) {
                 Button("About Uninstall") {
                     let credits = NSAttributedString(string: "Review installed apps and move selected files to the Trash.")

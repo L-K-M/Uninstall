@@ -70,3 +70,7 @@ The prototype keeps the existing safety model. The table and batch sheet are unc
 - **Dragging isn't required.** ⌘⌫, Return, Escape, the All/Defaults/None buttons and VoiceOver actions all work without it.
 - **No sound against the user's wishes.** Effects are synthesized in code, kept quiet, follow the system's "Play user interface sound effects" setting, and can be turned off with a menu toggle.
 - **No new surfaces.** Batch review, history and settings keep their current, plain form, so the pull gets the attention.
+
+## Since then: Dust, built as a lens
+
+Dust is now built as well, as the Forgotten wall (⌘2) beside the list rather than in place of it. Its pan is the list's batch selection, so the broom only changes which apps are checked; review and removal go through the same batch sheet as before. Building it settled two details the sketch left open. An app with no known date counts as recently used, so the broom never sweeps it on the first pass. And on a Mac where Spotlight is off, most dates are unknown: the wall then shows mostly question marks, which is accurate, not broken.

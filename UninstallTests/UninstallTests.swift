@@ -1430,13 +1430,186 @@ final class RootBedTests: XCTestCase {
     }
 
     func testSynthesizedEffectsAreDeterministicAndDoNotClip() {
-        let effects: [SoundBoard.Effect] = [.grip, .pop(0), .pop(4), .snip, .thud, .swallow, .settle, .tick]
+        let effects: [SoundBoard.Effect] = [.grip, .pop(0), .pop(4), .snip, .thud, .swallow, .settle, .tick,
+                                            .sweep, .land(0), .land(4), .nudge, .shakeOff]
         for effect in effects {
             let samples = SoundBoard.render(effect, sampleRate: 44_100)
             XCTAssertFalse(samples.isEmpty, "\(effect)")
             XCTAssertLessThan(samples.map(abs).max() ?? 1, 1, "\(effect)")
             XCTAssertEqual(samples, SoundBoard.render(effect, sampleRate: 44_100), "\(effect)")
             XCTAssertLessThan(Double(samples.count) / 44_100, 0.5, "\(effect)")
+        }
+    }
+}
+
+final class DustWallTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func monthsAgo(_ months: Double) -> Date {
+        now.addingTimeInterval(-months * Dust.month)
+    }
+
+    private func tiles(_ count: Int, side: CGFloat = 80) -> [(id: String, side: CGFloat)] {
+        (0..<count).map { ("t\($0)", side) }
+    }
+
+    func testDustSettlesAfterAMonthAndIsFullAtTwoYears() throws {
+        XCTAssertNil(Dust.level(lastOpened: nil, isRunning: false, now: now))
+        XCTAssertEqual(Dust.level(lastOpened: nil, isRunning: true, now: now), 0)
+        XCTAssertEqual(Dust.level(lastOpened: monthsAgo(0.5), isRunning: false, now: now), 0)
+        XCTAssertEqual(Dust.level(lastOpened: monthsAgo(1), isRunning: false, now: now), 0)
+        XCTAssertEqual(Dust.level(lastOpened: now.addingTimeInterval(3_600), isRunning: false, now: now), 0)
+
+        // Six months, the list's "Hide Used in Last 6 Months" line, already reads as dusty.
+        let six = try XCTUnwrap(Dust.level(lastOpened: monthsAgo(6), isRunning: false, now: now))
+        XCTAssertEqual(six, log(6) / log(24), accuracy: 0.0001)
+        XCTAssertGreaterThan(six, 0.5)
+        XCTAssertEqual(try XCTUnwrap(Dust.level(lastOpened: monthsAgo(24), isRunning: false, now: now)), 1, accuracy: 1e-9)
+        XCTAssertEqual(Dust.level(lastOpened: monthsAgo(60), isRunning: false, now: now), 1)
+        // A running app is clean however old its date.
+        XCTAssertEqual(Dust.level(lastOpened: monthsAgo(30), isRunning: true, now: now), 0)
+
+        var previous = 0.0
+        for months in stride(from: 1.0, through: 30, by: 0.25) {
+            let level = try XCTUnwrap(Dust.level(lastOpened: monthsAgo(months), isRunning: false, now: now))
+            XCTAssertGreaterThanOrEqual(level, previous, "\(months)")
+            previous = level
+        }
+    }
+
+    func testAgeLabelsCountDaysWeeksMonthsAndYears() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        func day(_ year: Int, _ month: Int, _ day: Int) throws -> Date {
+            try XCTUnwrap(calendar.date(from: DateComponents(year: year, month: month, day: day)))
+        }
+        let today = try day(2026, 12, 14)
+
+        XCTAssertEqual(Dust.ageLabel(today.addingTimeInterval(-2 * 86_400), now: today, calendar: calendar), "2 days ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2026, 12, 7), now: today, calendar: calendar), "1 week ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2026, 11, 2), now: today, calendar: calendar), "6 weeks ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2026, 10, 14), now: today, calendar: calendar), "2 months ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2025, 10, 14), now: today, calendar: calendar), "14 months ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2024, 12, 14), now: today, calendar: calendar), "2 years ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2021, 6, 1), now: today, calendar: calendar), "5 years ago")
+        XCTAssertEqual(Dust.readout(lastOpened: nil, isRunning: false, now: today), "Last opened date unknown")
+        XCTAssertEqual(Dust.readout(lastOpened: try day(2020, 1, 1), isRunning: true, now: today), "Running now")
+    }
+
+    func testTileAreaGrowsWithTheSquareRootOfTheFootprint() {
+        XCTAssertEqual(Dust.side(bytes: nil), 56)
+        XCTAssertEqual(Dust.side(bytes: 0), 40)
+        XCTAssertEqual(Dust.side(bytes: 2_000_000), 40)
+        // Sixteen times the bytes, four times the area.
+        XCTAssertEqual(Dust.side(bytes: 32_000_000), 80, accuracy: 0.001)
+        XCTAssertEqual(Dust.side(bytes: 1_250_000_000), 200, accuracy: 0.01)
+        XCTAssertEqual(Dust.side(bytes: 12_000_000_000), 200)
+    }
+
+    func testWallKeepsTheSortOrderInRowsWithoutOverlaps() throws {
+        let sides: [CGFloat] = [200, 120, 80, 80, 40, 40, 40, 160, 56, 40, 120, 200, 40]
+        let items = sides.enumerated().map { (id: "app\($0.offset)", side: $0.element) }
+        let width: CGFloat = 460
+        let layout = DustWallLayout(width: width, items: items)
+
+        XCTAssertEqual(layout.tiles.map(\.id), items.map(\.id))
+        for (left, right) in zip(layout.tiles, layout.tiles.dropFirst()) {
+            if left.row == right.row {
+                XCTAssertGreaterThanOrEqual(right.frame.minX - left.frame.maxX, DustWallLayout.spacing - 0.001)
+            } else {
+                XCTAssertEqual(right.row, left.row + 1)
+            }
+        }
+        for (index, tile) in layout.tiles.enumerated() {
+            XCTAssertEqual(tile.frame.width, sides[index])
+            XCTAssertGreaterThanOrEqual(tile.frame.minX, DustWallLayout.inset - 0.001)
+            XCTAssertLessThanOrEqual(tile.frame.maxX, width - DustWallLayout.inset + 0.001)
+            for other in layout.tiles[(index + 1)...] {
+                XCTAssertFalse(tile.frame.intersects(other.frame), "\(tile.id) overlaps \(other.id)")
+            }
+        }
+        let bottom = try XCTUnwrap(layout.tiles.map(\.frame.maxY).max())
+        XCTAssertEqual(layout.size.height, bottom + DustWallLayout.inset, accuracy: 0.001)
+
+        // A tile wider than a narrow pane shrinks to fit it; an empty wall keeps its insets.
+        XCTAssertEqual(DustWallLayout(width: 100, items: [("big", 200)]).tiles.first?.frame.width, 72)
+        XCTAssertEqual(DustWallLayout(width: 300, items: []).size, CGSize(width: 300, height: 2 * DustWallLayout.inset))
+    }
+
+    func testArrowKeysStepThroughTheOrderAndMoveBetweenRowsByPosition() {
+        // Three 80 pt tiles fit a 300 pt pane: rows [t0 t1 t2] [t3 t4 t5] [t6].
+        let layout = DustWallLayout(width: 300, items: tiles(7))
+        XCTAssertEqual(layout.tiles.map(\.row), [0, 0, 0, 1, 1, 1, 2])
+
+        XCTAssertEqual(layout.neighbor(of: nil, .down), "t0")
+        XCTAssertEqual(layout.neighbor(of: "gone", .up), "t0")
+        XCTAssertNil(layout.neighbor(of: "t0", .left))
+        XCTAssertNil(layout.neighbor(of: "t0", .up))
+        XCTAssertEqual(layout.neighbor(of: "t2", .right), "t3")
+        XCTAssertEqual(layout.neighbor(of: "t3", .left), "t2")
+        XCTAssertEqual(layout.neighbor(of: "t1", .down), "t4")
+        XCTAssertEqual(layout.neighbor(of: "t4", .up), "t1")
+        // The last row's only tile sits in the middle; every tile above leads to it.
+        XCTAssertEqual(layout.neighbor(of: "t5", .down), "t6")
+        XCTAssertEqual(layout.neighbor(of: "t6", .up), "t4")
+        XCTAssertNil(layout.neighbor(of: "t6", .down))
+        XCTAssertNil(layout.neighbor(of: "t6", .right))
+        XCTAssertNil(DustWallLayout(width: 300, items: []).neighbor(of: nil, .down))
+    }
+
+    func testBroomReachesTilesInTheOrderItPassesThem() throws {
+        let layout = DustWallLayout(width: 300, items: tiles(3))
+        let row = try XCTUnwrap(layout.frame(of: "t0")).midY
+
+        XCTAssertEqual(layout.tilesSwept(from: CGPoint(x: 0, y: row), to: CGPoint(x: 300, y: row), radius: 10),
+                       ["t0", "t1", "t2"])
+        XCTAssertEqual(layout.tilesSwept(from: CGPoint(x: 300, y: row), to: CGPoint(x: 0, y: row), radius: 10),
+                       ["t2", "t1", "t0"])
+        XCTAssertEqual(layout.tilesSwept(from: CGPoint(x: 0, y: 0), to: CGPoint(x: 300, y: 0), radius: 3), [])
+
+        // The broom's head reaches a tile when its edge comes within the radius.
+        let middle = try XCTUnwrap(layout.frame(of: "t1"))
+        let above = CGPoint(x: middle.midX, y: middle.minY - 20)
+        XCTAssertEqual(layout.tilesSwept(from: above, to: CGPoint(x: middle.midX, y: middle.minY - 11), radius: 10), [])
+        XCTAssertEqual(layout.tilesSwept(from: above, to: CGPoint(x: middle.midX, y: middle.minY - 9), radius: 10), ["t1"])
+        XCTAssertEqual(DustWallLayout.distance(from: CGPoint(x: middle.midX, y: middle.midY), to: middle), 0)
+    }
+
+    func testBroomCollectsDustyAppsAndRecentOnesOnlyOnASecondPass() {
+        let kinds: [String: DustSweep.Kind] = ["old": .dusty, "new": .clean, "safari": .protected, "kept": .dusty]
+        func kind(_ id: String) -> DustSweep.Kind { kinds[id] ?? .clean }
+        func inPan(_ id: String) -> Bool { id == "kept" }
+        func reached(_ id: String, _ outcome: DustSweep.Outcome) -> DustSweep.Reached { .init(id: id, outcome: outcome) }
+
+        var sweep = DustSweep()
+        XCTAssertEqual(sweep.advance(touched: ["old", "new"], kind: kind, inPan: inPan, now: 0),
+                       [reached("old", .collected), reached("new", .resisted)])
+        // Still under the broom: nothing new happens.
+        XCTAssertEqual(sweep.advance(touched: ["new"], kind: kind, inPan: inPan, now: 0.1), [])
+        // Off it and back within four seconds: the second pass takes it.
+        XCTAssertEqual(sweep.advance(touched: [], kind: kind, inPan: inPan, now: 0.2), [])
+        XCTAssertEqual(sweep.advance(touched: ["new"], kind: kind, inPan: inPan, now: 1), [reached("new", .collected)])
+        XCTAssertEqual(sweep.advance(touched: ["safari", "kept"], kind: kind, inPan: inPan, now: 1.1),
+                       [reached("safari", .refused), reached("kept", .alreadyInPan)])
+
+        // Resistance outlasts a lifted broom, but only for the second-sweep window.
+        var again = DustSweep()
+        _ = again.advance(touched: ["new"], kind: kind, inPan: inPan, now: 0)
+        again.lift()
+        XCTAssertEqual(again.advance(touched: ["new"], kind: kind, inPan: inPan, now: 3.5), [reached("new", .collected)])
+        var late = DustSweep()
+        _ = late.advance(touched: ["new"], kind: kind, inPan: inPan, now: 0)
+        late.lift()
+        XCTAssertEqual(late.advance(touched: ["new"], kind: kind, inPan: inPan, now: 4.5), [reached("new", .resisted)])
+    }
+
+    func testDustNoiseIsDeterministicAndInRange() {
+        var first = DustNoise(seed: 42)
+        var second = DustNoise(seed: 42)
+        for _ in 0..<1_000 {
+            let value = first.unit()
+            XCTAssertEqual(value, second.unit())
+            XCTAssertTrue((0..<1).contains(value))
         }
     }
 }
