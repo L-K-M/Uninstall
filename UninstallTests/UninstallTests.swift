@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 @testable import Uninstall
 import XCTest
 
@@ -1239,5 +1241,421 @@ final class UninstallTests: XCTestCase {
     private func allocatedBytes(_ url: URL) throws -> Int64 {
         let values = try url.resourceValues(forKeys: [.fileAllocatedSizeKey])
         return Int64(try XCTUnwrap(values.fileAllocatedSize))
+    }
+}
+
+/// The Uproot bed's pure layer: how related files map to strata, what the bed
+/// shows as chosen, and where everything is placed.
+final class RootBedTests: XCTestCase {
+    private let library = URL(fileURLWithPath: "/Users/test/Library", isDirectory: true)
+    private let identifier = "ch.lkmc.Uninstall.Editor"
+
+    private func item(_ path: String, _ category: RelatedCategory, bytes: Int64 = 4_096,
+                      complete: Bool = true, verified: Bool = true, needsScan: Bool = false,
+                      unreadableChildren: Bool = false) -> RelatedItem {
+        var usage = DiskUsage(bytes: bytes, isComplete: complete)
+        usage.hasOnlyUnreadableChildren = unreadableChildren
+        return RelatedItem(url: library.appendingPathComponent(path), category: category,
+                           identity: verified ? FileIdentity(stat()) : nil, usage: usage, needsContainerScan: needsScan)
+    }
+
+    private func app(protected: Bool = false) -> InstalledApp {
+        InstalledApp(id: "/Applications/Editor.app", url: URL(fileURLWithPath: "/Applications/Editor.app"), name: "Editor",
+                     bundleIdentifier: identifier, identity: FileIdentity(stat()), lastOpened: nil,
+                     isProtected: protected, vendorUninstaller: nil)
+    }
+
+    private func subject(_ items: [RelatedItem], selection: RelatedSelection? = nil, discovery: Bool = true,
+                         copies: Bool = false, protected: Bool = false) -> RootBedSubject {
+        let footprint = AppFootprint(bundle: DiskUsage(bytes: 1_000_000, isComplete: true), relatedItems: items,
+                                     relatedInventoryComplete: true)
+        let rules = selection ?? RelatedSelection(allowsRelatedRemoval: discovery && !copies && !protected, items: items)
+        return RootBedSubject.make(app: app(protected: protected), footprint: footprint, selection: rules,
+                                   hasCompleteDiscovery: discovery, hasOtherInstallations: copies, isRunning: false)
+    }
+
+    func testStrataOrderRelatedFilesFromRebuildableToPersonal() {
+        XCTAssertEqual(Stratum(.cache), .regenerates)
+        XCTAssertEqual(Stratum(.logs), .regenerates)
+        XCTAssertEqual(Stratum(.diagnostics), .regenerates)
+        XCTAssertEqual(Stratum(.preferences), .settings)
+        XCTAssertEqual(Stratum(.savedState), .settings)
+        XCTAssertEqual(Stratum(.launchAgent), .integrations)
+        XCTAssertEqual(Stratum(.support), .personal)
+        XCTAssertEqual(Stratum(.webData), .personal)
+        XCTAssertEqual(Stratum(.container), .personal)
+        // Every default-selected category sits in the shallowest stratum.
+        for category in RelatedCategory.allCases where category.selectedByDefault {
+            XCTAssertEqual(Stratum(category), .regenerates, "\(category)")
+        }
+        XCTAssertEqual(Stratum.allCases.sorted(), [.regenerates, .settings, .integrations, .personal])
+    }
+
+    func testSubjectChoosesExactlyWhatTheRemovalSelectionChooses() {
+        let cache = item("Caches/\(identifier)", .cache)
+        let support = item("Application Support/\(identifier)", .support)
+        let partial = item("Logs/\(identifier)", .logs, complete: false, unreadableChildren: true)
+        let container = item("Containers/\(identifier)", .container, complete: false, verified: false, needsScan: true)
+        let unverified = item("Preferences/\(identifier).plist", .preferences, verified: false)
+        let items = [cache, support, partial, container, unverified]
+        let rules = RelatedSelection(allowsRelatedRemoval: true, items: items).selecting(support)
+        let bed = subject(items, selection: rules)
+
+        XCTAssertNil(bed.lock)
+        XCTAssertEqual(Set(bed.chosenRoots.map(\.id)), rules.selectedIDs)
+        XCTAssertEqual(Set(bed.chosenRoots.map(\.id)), [cache.id, support.id])
+        let availability = Dictionary(uniqueKeysWithValues: bed.roots.map { ($0.id, $0.availability) })
+        XCTAssertEqual(availability[cache.id], .selectable)
+        XCTAssertEqual(availability[partial.id], .explicitOnly)
+        XCTAssertEqual(availability[container.id], .unmeasured)
+        XCTAssertEqual(availability[unverified.id], .unavailable)
+    }
+
+    func testSubjectLocksEveryRootWhenRelatedRemovalIsNotAllowed() {
+        let items = [item("Caches/\(identifier)", .cache)]
+        XCTAssertEqual(subject(items, protected: true).lock, .protectedApp)
+        XCTAssertEqual(subject(items, copies: true).lock, .sharedWithCopy)
+        XCTAssertEqual(subject(items, discovery: false).lock, .discoveryIncomplete)
+        for bed in [subject(items, copies: true), subject(items, discovery: false)] {
+            XCTAssertTrue(bed.roots.allSatisfy { $0.availability == .locked && !$0.chosen })
+        }
+        XCTAssertTrue(subject([]).isMeasured)
+    }
+
+    func testLabelsTellRootsOfTheSameCategoryApart() {
+        let items = [item("HTTPStorages/\(identifier)", .webData),
+                     item("HTTPStorages/\(identifier).binarycookies", .webData),
+                     item("Cookies/\(identifier).binarycookies", .webData),
+                     item("WebKit/\(identifier)", .webData),
+                     item("Caches/\(identifier)", .cache)]
+        let labels = RootBedSubject.labels(for: items)
+        XCTAssertEqual(labels[items[0].id], "HTTPStorages")
+        XCTAssertEqual(labels[items[1].id], "HTTPStorages cookies")
+        XCTAssertEqual(labels[items[2].id], "Cookies")
+        XCTAssertEqual(labels[items[3].id], "WebKit")
+        XCTAssertEqual(labels[items[4].id], "Cache")
+        XCTAssertEqual(Set(labels.values).count, labels.count)
+    }
+
+    func testLayoutPlacesEveryRootInsideItsStratumAndThePane() {
+        var items: [RelatedItem] = []
+        for index in 0..<7 { items.append(item("WebKit/\(identifier)-\(index)", .webData, bytes: Int64(index + 1) * 10_000)) }
+        items.append(item("Caches/\(identifier)", .cache, bytes: 300_000_000))
+        items.append(item("Preferences/\(identifier).plist", .preferences))
+        let bed = subject(items)
+        let layout = RootBedLayout(width: 380, minHeight: 300, roots: bed.roots)
+
+        XCTAssertEqual(layout.tips.count, items.count)
+        XCTAssertEqual(layout.bands.map(\.stratum), Stratum.allCases)
+        for root in bed.roots {
+            let tip = try! XCTUnwrap(layout.tips[root.id])
+            let band = try! XCTUnwrap(layout.bands.first { $0.stratum == root.stratum })
+            XCTAssertGreaterThan(tip.point.y, band.top, root.label)
+            XCTAssertLessThan(tip.tagCenter.y + RootBedLayout.tagSize.height / 2, band.bottom + 1, root.label)
+            XCTAssertGreaterThanOrEqual(tip.tagCenter.x - RootBedLayout.tagSize.width / 2, RootBedLayout.margin - 0.5)
+            XCTAssertLessThanOrEqual(tip.tagCenter.x + RootBedLayout.tagSize.width / 2, layout.size.width - RootBedLayout.margin + 0.5)
+        }
+        // A root runs down a lane between label columns, so it never crosses the label
+        // of a shallower root.
+        for root in bed.roots {
+            let lane = layout.tips[root.id]!.laneX
+            for other in bed.roots where other.stratum < root.stratum {
+                let tag = layout.tips[other.id]!.tagCenter.x
+                XCTAssertFalse(abs(lane - tag) < RootBedLayout.tagSize.width / 2, "\(root.label) crosses \(other.label)")
+            }
+        }
+        // Bands stack without gaps under the ground line.
+        XCTAssertEqual(layout.bands.first?.top, layout.groundY)
+        for (upper, lower) in zip(layout.bands, layout.bands.dropFirst()) { XCTAssertEqual(upper.bottom, lower.top) }
+        // Roots pop shallow to deep.
+        let orders = bed.roots.sorted { layout.tips[$0.id]!.popOrder < layout.tips[$1.id]!.popOrder }.map(\.stratum)
+        XCTAssertEqual(orders, orders.sorted())
+        // The icon lifts upward from a resting place on the ground.
+        XCTAssertLessThan(layout.liftedIconCenter.y, layout.restIconCenter.y)
+        XCTAssertLessThan(layout.restIconCenter.y, layout.groundY)
+    }
+
+    func testLayoutGivesSpareHeightToTheDeepestStratum() {
+        let bed = subject([item("Caches/\(identifier)", .cache)])
+        let compact = RootBedLayout(width: 380, minHeight: 0, roots: bed.roots)
+        let tall = RootBedLayout(width: 380, minHeight: compact.size.height + 200, roots: bed.roots)
+        XCTAssertEqual(tall.size.height, compact.size.height + 200, accuracy: 0.5)
+        XCTAssertEqual(tall.bands.last!.height, compact.bands.last!.height + 200, accuracy: 0.5)
+        XCTAssertEqual(tall.bands.dropLast().map(\.height), compact.bands.dropLast().map(\.height))
+        XCTAssertEqual(tall.tips, compact.tips)
+    }
+
+    func testCenterOutOrderAndThickness() {
+        XCTAssertEqual(RootBedLayout.centerOutOrder(0), [])
+        XCTAssertEqual(RootBedLayout.centerOutOrder(1), [0])
+        XCTAssertEqual(RootBedLayout.centerOutOrder(4), [1, 0, 2, 3])
+        XCTAssertEqual(RootBedLayout.centerOutOrder(5), [2, 1, 3, 0, 4])
+        XCTAssertEqual(RootBedLayout.thickness(bytes: 0), 1.5)
+        XCTAssertEqual(RootBedLayout.thickness(bytes: 10_000), 1.5)
+        XCTAssertEqual(RootBedLayout.thickness(bytes: 1_000_000_000), 11, accuracy: 0.01)
+        XCTAssertEqual(RootBedLayout.thickness(bytes: 50_000_000_000), 11)
+        XCTAssertLessThan(RootBedLayout.thickness(bytes: 1_000_000), RootBedLayout.thickness(bytes: 100_000_000))
+        XCTAssertEqual(RootBedLayout.stableHash("abc"), RootBedLayout.stableHash("abc"))
+    }
+
+    @MainActor
+    func testPullGetsHeavierWithWhatComesAlongWithinOneSwipe() {
+        let alone = subject([])
+        let small = subject([item("Caches/\(identifier)", .cache, bytes: 2_000_000)])
+        let heavy = subject([item("Caches/\(identifier)", .cache, bytes: 250_000_000)])
+        let huge = subject([item("Caches/\(identifier)", .cache, bytes: 80_000_000_000)])
+
+        XCTAssertEqual(UprootStage.uprootThreshold(alone), 52)
+        XCTAssertLessThan(UprootStage.uprootThreshold(small), UprootStage.uprootThreshold(heavy))
+        XCTAssertLessThanOrEqual(UprootStage.uprootThreshold(heavy), 72)
+        // Past a gigabyte the pull stops growing, so the gesture always fits one trackpad swipe.
+        XCTAssertEqual(UprootStage.uprootThreshold(huge), 72)
+    }
+
+    @MainActor
+    func testLettingGoFollowsThePointerAndKeepsTheBinForASecondDrag() {
+        let layout = RootBedLayout(width: 400, minHeight: 0, roots: [])
+        let rest = layout.restIconCenter
+        let mouth = layout.binMouth
+
+        // A flick: the soil gave with the pointer 70 pt up and the icon still 23 pt up.
+        XCTAssertEqual(UprootStage.release(pointer: CGPoint(x: rest.x, y: rest.y - 70),
+                                           icon: CGPoint(x: rest.x, y: rest.y - 23),
+                                           layout: layout, liftedDuringDrag: true), .float)
+        // Carried back over the hole, even before the icon has caught up.
+        XCTAssertEqual(UprootStage.release(pointer: CGPoint(x: rest.x + 10, y: rest.y - 12),
+                                           icon: CGPoint(x: rest.x + 40, y: rest.y - 60),
+                                           layout: layout, liftedDuringDrag: false), .replant)
+        // The drag that lifted the app can't also drop it into the bin.
+        XCTAssertEqual(UprootStage.release(pointer: mouth, icon: mouth, layout: layout, liftedDuringDrag: true), .float)
+        XCTAssertEqual(UprootStage.release(pointer: mouth, icon: mouth, layout: layout, liftedDuringDrag: false), .depart)
+    }
+
+    @MainActor
+    func testSettledBedWakesWhenItsLayoutChanges() async throws {
+        // No related files, so no root in the soil moves on a resize: only the
+        // layout change itself can wake the paused timeline to move the icon.
+        let bed = subject([])
+        let stage = UprootStage()
+        stage.present(bed.app.id)
+        let palette = SoilPalette(.light, contrast: .standard)
+        let icon = NSImage(size: NSSize(width: 64, height: 64))
+        func draw(width: CGFloat) {
+            let layout = RootBedLayout(width: width, minHeight: 300, roots: bed.roots)
+            let canvas = Canvas { context, _ in
+                stage.render(into: &context, subject: bed, layout: layout, image: icon, palette: palette,
+                             hovered: nil, reduceMotion: false)
+            }
+            _ = ImageRenderer(content: canvas.frame(width: layout.size.width, height: layout.size.height)).cgImage
+        }
+
+        for _ in 0..<50 where stage.isAnimating {
+            draw(width: 380)
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(stage.isAnimating, "the planted icon should settle and pause the timeline")
+
+        draw(width: 520)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(stage.isAnimating, "a wider bed moves the icon, so the timeline must run again")
+    }
+
+    func testSynthesizedEffectsAreDeterministicAndDoNotClip() {
+        let effects: [SoundBoard.Effect] = [.grip, .pop(0), .pop(4), .snip, .thud, .swallow, .settle, .tick,
+                                            .sweep, .land(0), .land(4), .nudge, .shakeOff]
+        for effect in effects {
+            let samples = SoundBoard.render(effect, sampleRate: 44_100)
+            XCTAssertFalse(samples.isEmpty, "\(effect)")
+            XCTAssertLessThan(samples.map(abs).max() ?? 1, 1, "\(effect)")
+            XCTAssertEqual(samples, SoundBoard.render(effect, sampleRate: 44_100), "\(effect)")
+            XCTAssertLessThan(Double(samples.count) / 44_100, 0.5, "\(effect)")
+        }
+    }
+}
+
+final class DustWallTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func monthsAgo(_ months: Double) -> Date {
+        now.addingTimeInterval(-months * Dust.month)
+    }
+
+    private func tiles(_ count: Int, side: CGFloat = 80) -> [(id: String, side: CGFloat)] {
+        (0..<count).map { ("t\($0)", side) }
+    }
+
+    func testDustSettlesAfterAMonthAndIsFullAtTwoYears() throws {
+        XCTAssertNil(Dust.level(lastOpened: nil, isRunning: false, now: now))
+        XCTAssertEqual(Dust.level(lastOpened: nil, isRunning: true, now: now), 0)
+        XCTAssertEqual(Dust.level(lastOpened: monthsAgo(0.5), isRunning: false, now: now), 0)
+        XCTAssertEqual(Dust.level(lastOpened: monthsAgo(1), isRunning: false, now: now), 0)
+        XCTAssertEqual(Dust.level(lastOpened: now.addingTimeInterval(3_600), isRunning: false, now: now), 0)
+
+        // Six months, the list's "Hide Used in Last 6 Months" line, already reads as dusty.
+        let six = try XCTUnwrap(Dust.level(lastOpened: monthsAgo(6), isRunning: false, now: now))
+        XCTAssertEqual(six, log(6) / log(24), accuracy: 0.0001)
+        XCTAssertGreaterThan(six, 0.5)
+        XCTAssertEqual(try XCTUnwrap(Dust.level(lastOpened: monthsAgo(24), isRunning: false, now: now)), 1, accuracy: 1e-9)
+        XCTAssertEqual(Dust.level(lastOpened: monthsAgo(60), isRunning: false, now: now), 1)
+        // A running app is clean however old its date.
+        XCTAssertEqual(Dust.level(lastOpened: monthsAgo(30), isRunning: true, now: now), 0)
+
+        var previous = 0.0
+        for months in stride(from: 1.0, through: 30, by: 0.25) {
+            let level = try XCTUnwrap(Dust.level(lastOpened: monthsAgo(months), isRunning: false, now: now))
+            XCTAssertGreaterThanOrEqual(level, previous, "\(months)")
+            previous = level
+        }
+    }
+
+    func testAgeLabelsCountDaysWeeksMonthsAndYears() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        func day(_ year: Int, _ month: Int, _ day: Int) throws -> Date {
+            try XCTUnwrap(calendar.date(from: DateComponents(year: year, month: month, day: day)))
+        }
+        let today = try day(2026, 12, 14)
+
+        XCTAssertEqual(Dust.ageLabel(today.addingTimeInterval(-2 * 86_400), now: today, calendar: calendar), "2 days ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2026, 12, 7), now: today, calendar: calendar), "1 week ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2026, 11, 2), now: today, calendar: calendar), "6 weeks ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2026, 10, 14), now: today, calendar: calendar), "2 months ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2025, 10, 14), now: today, calendar: calendar), "14 months ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2024, 12, 14), now: today, calendar: calendar), "2 years ago")
+        XCTAssertEqual(Dust.ageLabel(try day(2021, 6, 1), now: today, calendar: calendar), "5 years ago")
+        XCTAssertEqual(Dust.readout(lastOpened: nil, isRunning: false, now: today), "Last opened date unknown")
+        XCTAssertEqual(Dust.readout(lastOpened: try day(2020, 1, 1), isRunning: true, now: today), "Running now")
+    }
+
+    func testTileAreaGrowsWithTheSquareRootOfTheFootprint() {
+        XCTAssertEqual(Dust.side(bytes: nil), 56)
+        XCTAssertEqual(Dust.side(bytes: 0), 40)
+        XCTAssertEqual(Dust.side(bytes: 2_000_000), 40)
+        // Sixteen times the bytes, four times the area.
+        XCTAssertEqual(Dust.side(bytes: 32_000_000), 80, accuracy: 0.001)
+        XCTAssertEqual(Dust.side(bytes: 1_250_000_000), 200, accuracy: 0.01)
+        XCTAssertEqual(Dust.side(bytes: 12_000_000_000), 200)
+    }
+
+    func testWallKeepsTheSortOrderInRowsWithoutOverlaps() throws {
+        let sides: [CGFloat] = [200, 120, 80, 80, 40, 40, 40, 160, 56, 40, 120, 200, 40]
+        let items = sides.enumerated().map { (id: "app\($0.offset)", side: $0.element) }
+        let width: CGFloat = 460
+        let layout = DustWallLayout(width: width, items: items)
+
+        XCTAssertEqual(layout.tiles.map(\.id), items.map(\.id))
+        for (left, right) in zip(layout.tiles, layout.tiles.dropFirst()) {
+            if left.row == right.row {
+                XCTAssertGreaterThanOrEqual(right.frame.minX - left.frame.maxX, DustWallLayout.spacing - 0.001)
+            } else {
+                XCTAssertEqual(right.row, left.row + 1)
+            }
+        }
+        for (index, tile) in layout.tiles.enumerated() {
+            XCTAssertEqual(tile.frame.width, sides[index])
+            XCTAssertGreaterThanOrEqual(tile.frame.minX, DustWallLayout.inset - 0.001)
+            XCTAssertLessThanOrEqual(tile.frame.maxX, width - DustWallLayout.inset + 0.001)
+            for other in layout.tiles[(index + 1)...] {
+                XCTAssertFalse(tile.frame.intersects(other.frame), "\(tile.id) overlaps \(other.id)")
+            }
+        }
+        let bottom = try XCTUnwrap(layout.tiles.map(\.frame.maxY).max())
+        XCTAssertEqual(layout.size.height, bottom + DustWallLayout.inset, accuracy: 0.001)
+
+        // A tile wider than a narrow pane shrinks to fit it; an empty wall keeps its insets.
+        XCTAssertEqual(DustWallLayout(width: 100, items: [("big", 200)]).tiles.first?.frame.width, 72)
+        XCTAssertEqual(DustWallLayout(width: 300, items: []).size, CGSize(width: 300, height: 2 * DustWallLayout.inset))
+    }
+
+    func testArrowKeysStepThroughTheOrderAndMoveBetweenRowsByPosition() {
+        // Three 80 pt tiles fit a 300 pt pane: rows [t0 t1 t2] [t3 t4 t5] [t6].
+        let layout = DustWallLayout(width: 300, items: tiles(7))
+        XCTAssertEqual(layout.tiles.map(\.row), [0, 0, 0, 1, 1, 1, 2])
+
+        XCTAssertEqual(layout.neighbor(of: nil, .down), "t0")
+        XCTAssertEqual(layout.neighbor(of: "gone", .up), "t0")
+        XCTAssertNil(layout.neighbor(of: "t0", .left))
+        XCTAssertNil(layout.neighbor(of: "t0", .up))
+        XCTAssertEqual(layout.neighbor(of: "t2", .right), "t3")
+        XCTAssertEqual(layout.neighbor(of: "t3", .left), "t2")
+        XCTAssertEqual(layout.neighbor(of: "t1", .down), "t4")
+        XCTAssertEqual(layout.neighbor(of: "t4", .up), "t1")
+        // The last row's only tile sits in the middle; every tile above leads to it.
+        XCTAssertEqual(layout.neighbor(of: "t5", .down), "t6")
+        XCTAssertEqual(layout.neighbor(of: "t6", .up), "t4")
+        XCTAssertNil(layout.neighbor(of: "t6", .down))
+        XCTAssertNil(layout.neighbor(of: "t6", .right))
+        XCTAssertNil(DustWallLayout(width: 300, items: []).neighbor(of: nil, .down))
+    }
+
+    func testBroomReachesTilesInTheOrderItPassesThem() throws {
+        let layout = DustWallLayout(width: 300, items: tiles(3))
+        let row = try XCTUnwrap(layout.frame(of: "t0")).midY
+
+        XCTAssertEqual(layout.tilesSwept(from: CGPoint(x: 0, y: row), to: CGPoint(x: 300, y: row), radius: 10),
+                       ["t0", "t1", "t2"])
+        XCTAssertEqual(layout.tilesSwept(from: CGPoint(x: 300, y: row), to: CGPoint(x: 0, y: row), radius: 10),
+                       ["t2", "t1", "t0"])
+        XCTAssertEqual(layout.tilesSwept(from: CGPoint(x: 0, y: 0), to: CGPoint(x: 300, y: 0), radius: 3), [])
+
+        // The broom's head reaches a tile when its edge comes within the radius.
+        let middle = try XCTUnwrap(layout.frame(of: "t1"))
+        let above = CGPoint(x: middle.midX, y: middle.minY - 20)
+        XCTAssertEqual(layout.tilesSwept(from: above, to: CGPoint(x: middle.midX, y: middle.minY - 11), radius: 10), [])
+        XCTAssertEqual(layout.tilesSwept(from: above, to: CGPoint(x: middle.midX, y: middle.minY - 9), radius: 10), ["t1"])
+        XCTAssertEqual(DustWallLayout.distance(from: CGPoint(x: middle.midX, y: middle.midY), to: middle), 0)
+    }
+
+    func testBroomCollectsDustyAppsAndRecentOnesOnlyOnASecondPass() {
+        let kinds: [String: DustSweep.Kind] = ["old": .dusty, "new": .clean, "safari": .protected, "kept": .dusty]
+        func kind(_ id: String) -> DustSweep.Kind { kinds[id] ?? .clean }
+        func inPan(_ id: String) -> Bool { id == "kept" }
+        func reached(_ id: String, _ outcome: DustSweep.Outcome) -> DustSweep.Reached { .init(id: id, outcome: outcome) }
+
+        var sweep = DustSweep()
+        XCTAssertEqual(sweep.advance(touched: ["old", "new"], kind: kind, inPan: inPan, now: 0),
+                       [reached("old", .collected), reached("new", .resisted)])
+        // Still under the broom: nothing new happens.
+        XCTAssertEqual(sweep.advance(touched: ["new"], kind: kind, inPan: inPan, now: 0.1), [])
+        // Off it and back within four seconds: the second pass takes it.
+        XCTAssertEqual(sweep.advance(touched: [], kind: kind, inPan: inPan, now: 0.2), [])
+        XCTAssertEqual(sweep.advance(touched: ["new"], kind: kind, inPan: inPan, now: 1), [reached("new", .collected)])
+        XCTAssertEqual(sweep.advance(touched: ["safari", "kept"], kind: kind, inPan: inPan, now: 1.1),
+                       [reached("safari", .refused), reached("kept", .alreadyInPan)])
+
+        // Resistance outlasts a lifted broom, but only for the second-sweep window.
+        var again = DustSweep()
+        _ = again.advance(touched: ["new"], kind: kind, inPan: inPan, now: 0)
+        again.lift()
+        XCTAssertEqual(again.advance(touched: ["new"], kind: kind, inPan: inPan, now: 3.5), [reached("new", .collected)])
+        var late = DustSweep()
+        _ = late.advance(touched: ["new"], kind: kind, inPan: inPan, now: 0)
+        late.lift()
+        XCTAssertEqual(late.advance(touched: ["new"], kind: kind, inPan: inPan, now: 4.5), [reached("new", .resisted)])
+    }
+
+    func testResistanceNoteNamesWhyAnAppCountsAsRecent() {
+        XCTAssertEqual(DustSweep.resistanceNote(name: "Mail", level: 0, isRunning: true),
+                       "Mail is running. Sweep it again within a few seconds to add it.")
+        XCTAssertEqual(DustSweep.resistanceNote(name: "Quarry", level: nil, isRunning: false),
+                       "Quarry has no known last-opened date. Sweep it again within a few seconds to add it.")
+        XCTAssertEqual(DustSweep.resistanceNote(name: "Inkwell", level: 0, isRunning: false),
+                       "Inkwell was opened in the last month. Sweep it again within a few seconds to add it.")
+    }
+
+    func testManifestTallyCountsWhatMovesAndWhatStays() {
+        XCTAssertEqual(UprootManifest.tally(moving: 1, staying: 0), "1 item moves")
+        XCTAssertEqual(UprootManifest.tally(moving: 3, staying: 1), "3 items move and 1 stays")
+        XCTAssertEqual(UprootManifest.tally(moving: 3, staying: 7), "3 items move and 7 stay")
+    }
+
+    func testDustNoiseIsDeterministicAndInRange() {
+        var first = DustNoise(seed: 42)
+        var second = DustNoise(seed: 42)
+        for _ in 0..<1_000 {
+            let value = first.unit()
+            XCTAssertEqual(value, second.unit())
+            XCTAssertTrue((0..<1).contains(value))
+        }
     }
 }

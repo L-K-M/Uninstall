@@ -37,16 +37,22 @@ func appMatchesSearchTerm(_ app: InstalledApp, _ term: String, homePath: String 
 /// visible row.
 @MainActor
 enum IconCache {
-    private static let storage: NSCache<NSURL, NSImage> = {
-        let cache = NSCache<NSURL, NSImage>()
-        cache.countLimit = 512
+    private static let storage: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 768
         return cache
     }()
 
-    static func icon(for url: URL) -> NSImage {
-        let key = url as NSURL
+    /// The icon at a nominal size in points. Workspace icons report 32 pt, and
+    /// SwiftUI renders an `NSImage` at its nominal size before scaling it, so a
+    /// tile or the bed asks for a larger size to stay sharp. The copy shares the
+    /// original's representations.
+    static func icon(for url: URL, points: CGFloat = 32) -> NSImage {
+        let key = "\(Int(points))|\(url.path)" as NSString
         if let cached = storage.object(forKey: key) { return cached }
-        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        let base = NSWorkspace.shared.icon(forFile: url.path)
+        let icon = base.size.width == points ? base : (base.copy() as? NSImage ?? base)
+        icon.size = NSSize(width: points, height: points)
         storage.setObject(icon, forKey: key)
         return icon
     }

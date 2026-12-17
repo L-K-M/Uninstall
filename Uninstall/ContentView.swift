@@ -2,11 +2,11 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private func diskSize(_ bytes: Int64) -> String {
+func diskSize(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
 
-private func diskSize(_ usage: DiskUsage) -> String {
+func diskSize(_ usage: DiskUsage) -> String {
     if usage.isComplete { return usage.bytes == 0 ? "None" : diskSize(usage.bytes) }
     return usage.bytes > 0 ? "≥ " + diskSize(usage.bytes) : "Unavailable"
 }
@@ -33,6 +33,15 @@ struct ContentView: View {
     @State private var uncheckedByApp: [String: Set<String>] = [:]
     @State private var partialApprovalsByApp: [String: Set<String>] = [:]
     @State private var showingHistory = false
+    @State private var stage = UprootStage()
+    @State private var showingAbout = false
+    @AppStorage("uproot.hasPulled") private var hasPulled = false
+    @AppStorage(AppLens.preferenceKey) private var lens: AppLens = .list
+    @State private var readout = DustReadout()
+    /// The order apps went into the pan, so the pile grows at the end.
+    @State private var panOrder: [String] = []
+    /// Apps confirmed from the pan, which tips them out while they move.
+    @State private var panRemovalIDs: Set<String> = []
 
     @FocusState private var searchFocused: Bool
     @State private var filter: AppFilter = .all
@@ -57,35 +66,50 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 searchField
                 Divider()
-                appList
+                switch lens {
+                case .list: appList
+                case .wall: dustWall
+                }
                 Divider()
                 statusBar
             }
             .frame(minWidth: 440, idealWidth: 550)
 
             VStack(spacing: 0) {
-                if let receipt = model.receipt {
+                // The receipt waits until the app has dropped into the bin, so the
+                // pane doesn't shift under it mid-flight.
+                if let receipt = model.receipt, !stage.isInFlight {
                     receiptCard(for: receipt)
+                        .transition(.opacity)
+                        .task(id: receipt.id) {
+                            // The card is the only word on how a removal went, so VoiceOver hears it too.
+                            let outcome = receipt.problems.isEmpty ? "" : "Some selected items couldn’t be moved. "
+                            AccessibilityNotification.Announcement(outcome + receipt.summary).post()
+                        }
                     Divider()
                 }
-                if !model.checkedApps.isEmpty || model.tableSelection.count > 1 {
+                // On the wall, the pan is the batch selection's home.
+                if (!model.checkedApps.isEmpty && lens == .list) || model.tableSelection.count > 1 {
                     removalSelectionControls
                     Divider()
                 }
-                if let row = model.selectedRow {
-                    details(for: row)
-                } else {
-                    if model.tableSelection.count <= 1 {
-                        ContentUnavailableView("Select an App", systemImage: "macwindow",
-                                               description: Text("Review its storage and choose what to remove."))
-                    }
-                    Spacer(minLength: 0)
-                }
+                detailPane
             }
+            .animation(.easeOut(duration: 0.22), value: model.receipt != nil && !stage.isInFlight)
             .frame(minWidth: 320, idealWidth: 380, maxHeight: .infinity, alignment: .top)
         }
         .frame(minWidth: 770, minHeight: 470)
         .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Picker("View", selection: $lens) {
+                    ForEach(AppLens.allCases) { option in
+                        Label(option.title, systemImage: option.systemImage).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .help("Show apps as a list (⌘1) or as the Forgotten wall (⌘2)")
+            }
+
             ToolbarItem(placement: .automatic) {
                 Menu {
                     Button("Scan Again") { scan(includingContainers: false) }
@@ -119,8 +143,13 @@ struct ContentView: View {
             }
         }
         .task { model.start() }
+        .modifier(UprootSync(model: model, stage: stage, moveToTrash: moveToTrashAction,
+                             searchFocused: $searchFocused))
         .onChange(of: model.hasCompleteDiscovery) { _, complete in
             if !complete { partialApprovalsByApp.removeAll() }
+        }
+        .onChange(of: model.removingName == nil) { _, idle in
+            if idle { panRemovalIDs = [] }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
             .receive(on: RunLoop.main)) { _ in
@@ -143,6 +172,7 @@ struct ContentView: View {
             scan(includingContainers: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: .uninstallShowHistory)) { _ in
+            setDownLiftedApp()
             if model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil {
                 showingHistory = true
             }
@@ -158,16 +188,27 @@ struct ContentView: View {
                 searchFocused = false
             }
         }
-        .sheet(item: $model.pendingPlan) { plan in
+        // The selected app is reviewed in place, in the bed; other single-app plans use the sheet.
+        .sheet(item: Binding(
+            get: { model.pendingPlan.flatMap { $0.app.id == bedAppID ? nil : $0 } },
+            set: { plan in
+                if plan == nil, bedAppID == nil { model.pendingPlan = nil }
+            })) { plan in
             RemovalReview(plan: plan, willQuitRunningApps: model.isRunning(plan.app),
                           cancel: { model.pendingPlan = nil },
-                          confirm: { model.confirmRemoval(plan) })
+                          confirm: {
+                              notePanRemoval([plan.app.id])
+                              model.confirmRemoval(plan)
+                          })
         }
         .sheet(item: $model.pendingBatch) { batch in
             BatchRemovalReview(batch: batch,
                                willQuitRunningApps: batch.plans.contains { model.isRunning($0.app) },
                                cancel: { model.pendingBatch = nil },
-                               confirm: { model.confirmBatch(batch) })
+                               confirm: {
+                                   notePanRemoval(batch.plans.map(\.app.id))
+                                   model.confirmBatch(batch)
+                               })
         }
         .sheet(isPresented: $showingHistory) {
             TrashHistoryView(model: model)
@@ -222,6 +263,9 @@ struct ContentView: View {
             set: { ids in
                 let hidden = model.tableSelection.subtracting(rows.map(\.id))
                 model.tableSelection = ids.union(hidden)
+                // Choosing an app in the list moves focus out of the search field, as a
+                // click in a Finder or Mail list does, so ⌘⌫ and Return act on the app.
+                searchFocused = false
             }
         )
         return Table(rows, selection: selection, sortOrder: tableSortOrder) {
@@ -269,22 +313,106 @@ struct ContentView: View {
                 rowActions(for: row)
             }
         }
-        .overlay {
-            if rows.isEmpty {
-                if model.isDiscovering && model.rows.isEmpty {
-                    ProgressView("Finding installed apps…")
-                } else if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ContentUnavailableView.search(text: search)
-                } else if filter != .all, !model.rows.isEmpty {
-                    ContentUnavailableView("No Apps Match This Filter", systemImage: "line.3.horizontal.decrease.circle")
-                } else if !model.incompleteLocations.isEmpty {
-                    ContentUnavailableView("Scan Incomplete", systemImage: "exclamationmark.triangle",
-                                           description: Text("Some app locations couldn’t be scanned."))
-                } else {
-                    ContentUnavailableView("No Apps Found", systemImage: "macwindow")
-                }
+        .overlay { emptyState(rows) }
+    }
+
+    @ViewBuilder
+    private func emptyState(_ rows: [AppRow]) -> some View {
+        if rows.isEmpty {
+            if model.isDiscovering && model.rows.isEmpty {
+                ProgressView("Finding installed apps…")
+            } else if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ContentUnavailableView.search(text: search)
+            } else if filter != .all, !model.rows.isEmpty {
+                ContentUnavailableView("No Apps Match This Filter", systemImage: "line.3.horizontal.decrease.circle")
+            } else if !model.incompleteLocations.isEmpty {
+                ContentUnavailableView("Scan Incomplete", systemImage: "exclamationmark.triangle",
+                                       description: Text("Some app locations couldn’t be scanned."))
+            } else {
+                ContentUnavailableView("No Apps Found", systemImage: "macwindow")
             }
         }
+    }
+
+    // MARK: Forgotten wall
+
+    private var dustWall: some View {
+        let rows = visibleRows
+        let now = Date.now
+        return DustWallView(tiles: rows.map { dustTile(for: $0, now: now) }, selectedIDs: model.tableSelection,
+                            pan: panSummary, readout: readout, actions: dustActions, takesFocus: !searchFocused) { id in
+            if let row = rows.first(where: { $0.id == id }) { rowActions(for: row) }
+        }
+        .overlay { emptyState(rows) }
+    }
+
+    private func dustTile(for row: AppRow, now: Date) -> DustTileModel {
+        let running = model.isRunning(row.app)
+        // Hundredths, so the passing of time between two redraws never counts as a change.
+        let level = Dust.level(lastOpened: row.lastOpened, isRunning: running, now: now).map { ($0 * 100).rounded() / 100 }
+        return DustTileModel(id: row.id, name: row.name, url: row.app.url, side: Dust.side(bytes: row.footprint?.totalBytes),
+                             dust: level, lastOpened: row.lastOpened, bytes: row.footprint?.totalBytes,
+                             bytesAreComplete: row.footprint?.isComplete ?? false,
+                             sizeBucket: UprootStage.sizeBucket(row.footprint?.totalBytes ?? 0),
+                             isProtected: row.app.isProtected, isRunning: running,
+                             inPan: model.checkedApps.contains(row.id))
+    }
+
+    private var dustActions: DustWallActions {
+        DustWallActions(
+            select: { id in model.tableSelection = id.map { [$0] } ?? [] },
+            setInPan: { id, inPan in
+                guard model.removingName == nil, let row = model.rows.first(where: { $0.id == id }) else {
+                    return model.checkedApps.contains(id)
+                }
+                model.setChecked(inPan, for: row)
+                panOrder.removeAll { $0 == id || !model.checkedApps.contains($0) }
+                if model.checkedApps.contains(id) { panOrder.append(id) }
+                return model.checkedApps.contains(id)
+            },
+            review: { model.prepareSelectedRemoval(relatedIDs: checkedFiles) },
+            empty: {
+                guard model.removingName == nil else { return }
+                model.clearCheckedApps()
+                panOrder.removeAll()
+                SoundBoard.shared.play(.tick, volume: 0.5)
+            })
+    }
+
+    /// The pan's contents and what reviewing them would move: each app's bundle
+    /// plus the related files chosen for it, as in the batch review.
+    private var panSummary: DustPanSummary {
+        let checked = model.orderedRows.filter { model.checkedApps.contains($0.id) }
+        // Apps checked in the list come first, then the ones swept in, in the order they landed.
+        let rank = Dictionary(panOrder.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        let rows = checked.enumerated()
+            .sorted { (rank[$0.element.id] ?? -1, $0.offset) < (rank[$1.element.id] ?? -1, $1.offset) }
+            .map(\.element)
+        var bytes: Int64 = 0
+        var complete = true
+        for row in rows {
+            guard let footprint = row.footprint else {
+                complete = false
+                continue
+            }
+            let chosen = selection(for: row)
+            bytes += footprint.bundle.bytes + chosen.selectedBytes
+            complete = complete && footprint.bundle.isComplete && chosen.isComplete
+        }
+        let size = complete || bytes > 0 ? diskSize(DiskUsage(bytes: bytes, isComplete: complete)) : "measuring"
+        return DustPanSummary(
+            items: rows.map { DustPanItem(id: $0.id, url: $0.app.url,
+                                          sizeBucket: UprootStage.sizeBucket($0.footprint?.totalBytes ?? 0)) },
+            title: "\(rows.count) \(rows.count == 1 ? "app" : "apps") · \(size)",
+            canReview: model.canReviewRemoval,
+            canEmpty: model.removingName == nil,
+            tipping: model.removingName == nil ? [] : panRemovalIDs)
+    }
+
+    /// Confirming apps that are all in the pan tips them out of it while they move.
+    private func notePanRemoval(_ ids: [String]) {
+        let confirmed = Set(ids)
+        panRemovalIDs = lens == .wall && confirmed.isSubset(of: model.checkedApps) ? confirmed : []
     }
 
     private func appCheckbox(for row: AppRow) -> some View {
@@ -341,6 +469,12 @@ struct ContentView: View {
         .lineLimit(1)
         .padding(.horizontal, 12)
         .frame(height: 31)
+        .overlay {
+            // What the pointer is over on the wall, unless a removal is under way.
+            if lens == .wall, model.removingName == nil, model.quittingForRemoval == nil {
+                DustReadoutLine(readout: readout)
+            }
+        }
         .accessibilityIdentifier("scanStatus")
     }
 
@@ -365,26 +499,175 @@ struct ContentView: View {
         .padding(14)
     }
 
-    private func details(for row: AppRow) -> some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    identityHeader(for: row)
-                    AppResearchPanel(app: row.app, research: research)
-                    if let footprint = row.footprint {
-                        storageCard(for: footprint)
-                        relatedFiles(for: row, footprint: footprint)
-                    } else {
-                        ProgressView("Measuring storage…").controlSize(.small)
-                    }
-                }
-                .padding(18)
-                .frame(maxWidth: .infinity, alignment: .leading)
+    /// The departing app while it is on its way out (and the hole it leaves until
+    /// another app is chosen), otherwise the selected app.
+    @ViewBuilder
+    private var detailPane: some View {
+        if let departed = shownDeparture {
+            departedPane(departed)
+        } else if let row = model.selectedRow {
+            details(for: row)
+        } else {
+            if model.tableSelection.count <= 1 {
+                ContentUnavailableView("Select an App", systemImage: "macwindow",
+                                       description: Text("Review its storage and choose what to remove."))
             }
+            Spacer(minLength: 0)
+        }
+    }
 
+    private var shownDeparture: DepartedSubject? {
+        guard let departed = stage.departed else { return nil }
+        return stage.phase != .gone || model.selectedRow == nil ? departed : nil
+    }
+
+    private func details(for row: AppRow) -> some View {
+        let plan = model.pendingPlan.flatMap { $0.app.id == row.id ? $0 : nil }
+        return VStack(spacing: 0) {
+            identityHeader(for: row)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
             Divider()
-            controls(for: row)
-                .padding(14)
+            RootBedView(subject: bedSubject(for: row), icon: IconCache.icon(for: row.app.url, points: 128),
+                        plan: stage.phase == .lifted ? plan : nil,
+                        busyText: nil, showsHint: !hasPulled, returnEnabled: !searchFocused,
+                        stage: stage, actions: bedActions(for: row))
+                // A new app is a new bed: any drag in progress on the old one ends with it.
+                .id(row.id)
+            if plan == nil || stage.phase != .lifted {
+                Divider()
+                controls(for: row)
+                    .padding(14)
+            }
+        }
+    }
+
+    /// The bed while an app is on its way to the Trash, and the hole it leaves behind.
+    private func departedPane(_ departed: DepartedSubject) -> some View {
+        // The hole stays after its app has gone, so a later removal (a batch from
+        // the pan, say) can run under it. Name whatever is moving now.
+        let busy: String? = if let quitting = model.quittingForRemoval {
+            "Asking \(quitting) to quit…"
+        } else if let removing = model.removingName {
+            "Moving \(removing) to the Trash…"
+        } else {
+            nil
+        }
+        let chips = statusChips(app: departed.subject.app, isRunning: departed.subject.isRunning,
+                                duplicate: departed.subject.lock == .sharedWithCopy, openVendorUninstaller: nil)
+        return VStack(spacing: 0) {
+            identityHeader(app: departed.subject.app, chips: chips, research: false)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+            Divider()
+            RootBedView(subject: departed.subject, icon: departed.icon, plan: nil, busyText: busy,
+                        showsHint: false, returnEnabled: false, stage: stage, actions: .inert)
+        }
+    }
+
+    // MARK: Uproot
+
+    /// The app whose plan the bed is reviewing. Only a lifted bed owns a plan; any
+    /// other single-app plan (from the batch controls) uses the review sheet.
+    private var bedAppID: String? {
+        stage.phase == .lifted && stage.departed == nil ? model.selectedRow?.id : nil
+    }
+
+    private var moveToTrashAction: MoveToTrashAction? {
+        // In a search field with text, ⌘⌫ deletes to the start of the line, so the
+        // command steps aside. An empty field has nothing to delete.
+        guard !searchFocused || search.isEmpty, stage.phase == .resting, stage.departed == nil, model.pendingPlan == nil,
+              model.pendingBatch == nil, !showingHistory, let row = model.selectedRow else { return nil }
+        return MoveToTrashAction { triggerUproot(row) }
+    }
+
+    private func bedSubject(for row: AppRow) -> RootBedSubject {
+        RootBedSubject.make(app: row.app, footprint: row.footprint, selection: selection(for: row),
+                            hasCompleteDiscovery: model.hasCompleteDiscovery,
+                            hasOtherInstallations: row.hasOtherInstallations, isRunning: model.isRunning(row.app))
+    }
+
+    private func triggerUproot(_ row: AppRow) {
+        stage.autoUproot(subject: bedSubject(for: row), uproot: { uproot(row) })
+    }
+
+    /// Asks the model for a removal plan. The bed lifts the app only when one exists.
+    private func uproot(_ row: AppRow) -> UprootResponse {
+        if row.app.isProtected { return .refused(RootLock.protectedApp.explanation) }
+        if model.isDiscovering { return .refused("Uninstall is still finding apps. Try again in a moment.") }
+        // Pulling before the measurement lands would plan the app alone and leave its files behind.
+        if row.footprint == nil { return .refused("Still measuring \(row.name)’s related files.") }
+        guard model.canReviewRemoval else {
+            return .refused(model.removingName != nil ? "Another removal is in progress." : "Finish the current review first.")
+        }
+        model.prepareRemoval(for: row, relatedIDs: checkedFiles(for: row))
+        guard let plan = model.pendingPlan, plan.app.id == row.id else {
+            return .refused("\(row.name) changed after the scan. Scan again before removing it.")
+        }
+        hasPulled = true
+        return .lifted(Set(plan.relatedItems.map(\.id)))
+    }
+
+    private func bedActions(for row: AppRow) -> RootBedActions {
+        RootBedActions(
+            uproot: { uproot(row) },
+            confirm: {
+                guard let plan = model.pendingPlan, plan.app.id == row.id else { return false }
+                // An app pulled from the pan tips out of it like a batch does, and an
+                // earlier batch that failed at once leaves no stale tipping behind.
+                notePanRemoval([plan.app.id])
+                model.confirmRemoval(plan)
+                return model.removingName != nil
+            },
+            cancel: {
+                if model.pendingPlan?.app.id == row.id { model.pendingPlan = nil }
+            },
+            toggle: { root in toggleRoot(root, in: row) },
+            setMoving: { root, moving in setRoot(root, moving: moving, in: row) },
+            scanContainers: { scan(includingContainers: true) },
+            selectAll: {
+                selectAll(row.footprint?.relatedItems ?? [], in: row)
+                SoundBoard.shared.play(.tick, volume: 0.5)
+            },
+            selectDefaults: {
+                checkedByApp[row.id] = nil
+                uncheckedByApp[row.id] = nil
+                partialApprovalsByApp[row.id] = nil
+                SoundBoard.shared.play(.tick, volume: 0.5)
+            },
+            selectNone: {
+                selectNone(row.footprint?.relatedItems ?? [], in: row)
+                SoundBoard.shared.play(.tick, volume: 0.5)
+            }
+        )
+    }
+
+    private func toggleRoot(_ root: BedRoot, in row: AppRow) {
+        setRoot(root, moving: !selection(for: row).selectedIDs.contains(root.id), in: row)
+    }
+
+    private func setRoot(_ root: BedRoot, moving: Bool, in row: AppRow) {
+        let current = selection(for: row)
+        let updated = moving ? current.selecting(root.item) : current.deselecting(root.item)
+        checkedByApp[row.id] = updated.checked
+        uncheckedByApp[row.id] = updated.unchecked
+        partialApprovalsByApp[row.id] = updated.partialApprovals
+        SoundBoard.shared.play(.tick, volume: 0.55)
+        replanIfLifted(row)
+    }
+
+    /// While an app is lifted, a change of choice rebuilds the plan, so the manifest
+    /// and the confirmation always describe the same set of files.
+    private func replanIfLifted(_ row: AppRow) {
+        guard let plan = model.pendingPlan, plan.app.id == row.id else { return }
+        model.pendingPlan = nil
+        model.prepareRemoval(for: row, relatedIDs: checkedFiles(for: row))
+        if let replanned = model.pendingPlan, replanned.app.id == row.id {
+            stage.planChanged(Set(replanned.relatedItems.map(\.id)))
+        } else {
+            stage.replant()
         }
     }
 
@@ -454,26 +737,43 @@ struct ContentView: View {
     // MARK: Identity header
 
     private func identityHeader(for row: AppRow) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                AppIcon(url: row.app.url, size: 56)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(row.name)
+        identityHeader(app: row.app, chips: statusChips(for: row), research: true)
+    }
+
+    /// Name, version and path, plus status chips. The departing pane uses the same
+    /// header so the bed below it doesn't jump when an app is confirmed.
+    private func identityHeader(app: InstalledApp, chips: [AppStatusChip], research: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(app.name)
                         .font(.title2.weight(.semibold))
                         .textSelection(.enabled)
-                    if let version = row.app.version {
-                        Text("Version \(version)").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Text(displayedPath(row.app.url))
+                    Text([app.version.map { "Version \($0)" }, displayedPath(app.url)]
+                        .compactMap { $0 }.joined(separator: " · "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .lineLimit(2)
+                        .truncationMode(.middle)
                 }
                 Spacer(minLength: 0)
+                Button {
+                    showingAbout.toggle()
+                } label: {
+                    Label("About", systemImage: "info.circle")
+                }
+                .buttonStyle(.borderless)
+                .help("What this app is, from the Mac App Store, Homebrew or a web search")
+                .opacity(research ? 1 : 0)
+                .disabled(!research)
+                .popover(isPresented: $showingAbout, arrowEdge: .bottom) {
+                    AppResearchPanel(app: app, research: self.research)
+                        .padding(16)
+                        .frame(width: 340)
+                }
             }
 
-            let chips = statusChips(for: row)
             if !chips.isEmpty {
                 HStack(spacing: 6) {
                     ForEach(chips) { chip in
@@ -485,223 +785,34 @@ struct ContentView: View {
     }
 
     private func statusChips(for row: AppRow) -> [AppStatusChip] {
+        statusChips(app: row.app, isRunning: model.isRunning(row.app), duplicate: row.hasOtherInstallations,
+                    openVendorUninstaller: { model.openVendorUninstaller(for: row) })
+    }
+
+    private func statusChips(app: InstalledApp, isRunning: Bool, duplicate: Bool,
+                             openVendorUninstaller: (() -> Void)?) -> [AppStatusChip] {
         var chips: [AppStatusChip] = []
-        if row.app.isProtected {
+        if app.isProtected {
             chips.append(AppStatusChip(title: "Protected", systemImage: "lock",
                                        explanation: "Uninstall shows this app’s size but will not move it."))
         }
-        if model.isRunning(row.app) {
+        if isRunning {
             chips.append(AppStatusChip(title: "Running", systemImage: "play",
                                        explanation: "Uninstall will ask this app to quit when you confirm removal."))
         }
-        if row.hasOtherInstallations {
+        if duplicate {
             chips.append(AppStatusChip(title: "Duplicate install", systemImage: "rectangle.2.onrectangle",
                                        explanation: "Another installed copy uses the same bundle ID, so related files are shared and cannot be removed."))
         }
-        if row.app.vendorUninstaller != nil {
+        if app.vendorUninstaller != nil {
             chips.append(AppStatusChip(title: "Vendor uninstaller", systemImage: "wrench.and.screwdriver",
                                        explanation: "The vendor ships an uninstaller for this app. Click to open it.",
-                                       action: { model.openVendorUninstaller(for: row) }))
+                                       action: openVendorUninstaller))
         }
         return chips
     }
 
-    // MARK: Storage
-
-    private func storageCard(for footprint: AppFootprint) -> some View {
-        let total = footprint.totalBytes
-        let slices = storageSlices(for: footprint)
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Storage").font(.headline)
-                Spacer()
-                Text(diskSize(DiskUsage(bytes: total, isComplete: footprint.isComplete)))
-                    .font(.headline).monospacedDigit()
-            }
-
-            if total > 0 {
-                GeometryReader { geometry in
-                    HStack(spacing: 0) {
-                        ForEach(slices.filter { $0.usage.bytes > 0 }) { slice in
-                            slice.color
-                                .frame(width: geometry.size.width * CGFloat(slice.usage.bytes) / CGFloat(total))
-                        }
-                    }
-                }
-                .frame(height: 8)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-                .accessibilityElement()
-                .accessibilityLabel("Measured storage breakdown")
-                .accessibilityValue(slices.map { "\($0.name) \(diskSize($0.usage))" }.joined(separator: ", "))
-
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(slices) { slice in
-                        legend(slice.color, slice.name, diskSize(slice.usage))
-                    }
-                }
-            }
-
-            Text("Allocated space for the app bundle and the related files Uninstall can identify. "
-                + "Space stays in use until the Trash is emptied. Shared storage and snapshots can affect how much becomes available.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            if !footprint.isComplete {
-                if footprint.relatedItems.contains(where: \.needsContainerScan) {
-                    Label("App container not yet scanned.", systemImage: "info.circle")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            if !footprint.bundle.isComplete || !footprint.relatedInventoryComplete
-                || footprint.relatedItems.contains(where: { !$0.needsContainerScan && !$0.usage.isComplete }) {
-                Label("Some sizes are unavailable, so the measured total may be lower.",
-                      systemImage: "info.circle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private struct StorageSlice: Identifiable {
-        var id: String { name }
-        let name: String
-        let usage: DiskUsage
-        let color: Color
-    }
-
-    private func storageSlices(for footprint: AppFootprint) -> [StorageSlice] {
-        let colors: [Color] = [.teal, .indigo, .orange, .purple, .mint, .pink, .cyan]
-        let related = Dictionary(grouping: footprint.relatedItems, by: \.category)
-        let app = StorageSlice(name: "App", usage: footprint.bundle, color: .accentColor)
-        return [app] + RelatedCategory.allCases.enumerated().compactMap { index, category in
-            guard let items = related[category], items.contains(where: { !$0.needsContainerScan }) else { return nil }
-            let usage = DiskUsage(bytes: items.reduce(0) { $0 + $1.usage.bytes },
-                                  isComplete: items.allSatisfy(\.usage.isComplete))
-            return StorageSlice(name: category.rawValue, usage: usage, color: colors[index % colors.count])
-        }
-    }
-
-    private func legend(_ color: Color, _ label: String, _ value: String) -> some View {
-        HStack(spacing: 5) {
-            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 8, height: 8)
-            Text(label).foregroundStyle(.secondary)
-            if !value.isEmpty {
-                Text(value).monospacedDigit()
-            }
-        }
-        .font(.caption)
-    }
-
-    // MARK: Related files
-
-    private func relatedFiles(for row: AppRow, footprint: AppFootprint) -> some View {
-        let items = footprint.relatedItems
-        let selectable = items.filter(\.canRemove)
-        let selectionDisabled = !model.hasCompleteDiscovery || row.hasOtherInstallations
-            || row.app.isProtected || model.removingName != nil
-
-        return VStack(alignment: .leading, spacing: 10) {
-            Divider()
-
-            HStack(alignment: .firstTextBaseline) {
-                Text("Related Files").font(.headline)
-                Spacer()
-                if !selectable.isEmpty && !selectionDisabled {
-                    Button("All") { selectAll(items, in: row) }
-                        .buttonStyle(.borderless)
-                    Button("Defaults") {
-                        checkedByApp[row.id] = nil
-                        uncheckedByApp[row.id] = nil
-                        partialApprovalsByApp[row.id] = nil
-                    }
-                    .buttonStyle(.borderless)
-                    Button("None") { selectNone(items, in: row) }
-                        .buttonStyle(.borderless)
-                }
-            }
-            .font(.caption)
-
-            if !model.incompleteLocations.isEmpty {
-                Text("Some app locations couldn’t be scanned. Related files may be shared with another copy.")
-                    .font(.caption).foregroundStyle(.secondary)
-                ForEach(model.incompleteLocations, id: \.self) { url in
-                    Text(displayedPath(url)).font(.caption).textSelection(.enabled)
-                }
-            } else if !model.hasCompleteDiscovery {
-                Text("Related-file choices become available after app discovery.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if row.hasOtherInstallations {
-                Text("Another installed copy uses the same bundle ID, so its related files are shared. "
-                    + "They are never selected.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if row.app.isProtected {
-                Text("Storage covers the app bundle only.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if items.isEmpty {
-                Text("No related files found.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Text("Caches and logs are selected by default; preferences, saved data and "
-                    + "containers are not.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            ForEach(fileGroups, id: \.title) { group in
-                let members = items.filter { group.categories.contains($0.category) }
-                if !members.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(group.title).font(.caption.weight(.semibold))
-                        Text(group.note).font(.caption).foregroundStyle(.secondary)
-                        ForEach(members) { item in
-                            relatedFileRow(item, row: row, selectionDisabled: selectionDisabled)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var fileGroups: [(title: String, note: String, categories: [RelatedCategory])] {
-        [("Caches and Logs", "Usually regenerate as the app is used.", [.cache, .logs, .diagnostics]),
-         ("Settings and Support", "May contain preferences, documents, or saved state.", [.preferences, .support, .savedState]),
-         ("Website Data", "May include sign-in data.", [.webData]),
-         ("Integrations", "May affect background helpers or other apps.", [.scripts, .launchAgent, .preferencePane, .plugin, .quickLook]),
-         ("App Containers", "May contain documents and other app data.", [.container])]
-    }
-
-    private func relatedFileRow(_ item: RelatedItem, row: AppRow, selectionDisabled: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Toggle(item.category.rawValue, isOn: binding(for: item, in: row))
-                    .toggleStyle(.checkbox)
-                    .disabled(!item.canRemove || selectionDisabled)
-                Spacer(minLength: 4)
-                Text(item.needsContainerScan ? "Scan needed" : diskSize(item.usage))
-                    .monospacedDigit()
-                Button {
-                    model.reveal(item.url)
-                } label: {
-                    Image(systemName: "arrow.up.forward.app")
-                }
-                .buttonStyle(.borderless)
-                .help("Show in Finder")
-                .disabled(model.removingName != nil)
-            }
-            Text(displayedPath(item.url))
-                .textSelection(.enabled)
-            if item.needsContainerScan {
-                Button("Scan Including App Containers") { scan(includingContainers: true) }
-                    .disabled(model.isScanning || model.removingName != nil)
-            } else if item.requiresExplicitSelection {
-                Text("Some contents could not be read. Select this folder explicitly to move it and its contents.")
-                    .foregroundStyle(.secondary)
-            } else if let note = item.category.note {
-                Text(note)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .font(.caption)
-    }
+    // MARK: Related-file choices
 
     private func selectAll(_ items: [RelatedItem], in row: AppRow) {
         let updated = selection(for: row).selectingAll()
@@ -720,26 +831,11 @@ struct ContentView: View {
     // MARK: Footer
 
     private func controls(for row: AppRow) -> some View {
-        let blocked = row.app.isProtected || !model.canReviewRemoval
-        let sharedData = row.hasOtherInstallations
-        let selected = checkedFiles(for: row)
-        let removeFiles = !selected.isEmpty && !sharedData
-        let primaryTitle = removeFiles ? "Review & Remove…" : "Remove App Only…"
+        let blocked = row.app.isProtected || !model.canReviewRemoval || stage.phase != .resting
 
-        return VStack(alignment: .leading, spacing: 10) {
-            if let chip = statusChips(for: row).first {
-                Label(chip.title, systemImage: chip.systemImage)
-                    .font(.caption).foregroundStyle(.secondary)
-                Text(chip.explanation)
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if selected.isEmpty && !sharedData {
-                Text("No related files selected — only the app bundle will move.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if sharedData {
-                Text("Only the app bundle can move while another copy shares its data.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
+        // The bed above already explains locks and running apps, so the footer
+        // carries only the total and the actions.
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Selected to remove")
@@ -757,19 +853,13 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Show in Finder")
+                .accessibilityLabel("Show in Finder")
                 .disabled(model.removingName != nil)
 
-                if removeFiles {
-                    Button("App Only") { model.prepareRemoval(for: row, relatedIDs: []) }
-                        .buttonStyle(.borderless)
-                        .disabled(blocked)
-                }
-
-                Button(primaryTitle) {
-                    model.prepareRemoval(for: row, relatedIDs: selected)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(blocked)
+                Button("Move to Trash…") { triggerUproot(row) }
+                    .buttonStyle(.borderedProminent)
+                    .help("Review exactly what moves to the Trash (⌘⌫)")
+                    .disabled(blocked)
             }
         }
     }
@@ -798,19 +888,6 @@ struct ContentView: View {
         selection(for: row).selectedIDs
     }
 
-    private func binding(for item: RelatedItem, in row: AppRow) -> Binding<Bool> {
-        Binding {
-            selection(for: row).selectedIDs.contains(item.id)
-        } set: { checked in
-            let updated = checked
-                ? selection(for: row).selecting(item)
-                : selection(for: row).deselecting(item)
-            checkedByApp[row.id] = updated.checked
-            uncheckedByApp[row.id] = updated.unchecked
-            partialApprovalsByApp[row.id] = updated.partialApprovals
-        }
-    }
-
     private func exportCurrentList() {
         guard model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil, !showingHistory else { return }
         var lines = ["Name,Bundle ID,Path,Measured Bytes,Last Opened"]
@@ -833,10 +910,21 @@ struct ContentView: View {
     }
 
     private func scan(includingContainers: Bool) {
+        setDownLiftedApp()
         guard model.pendingPlan == nil, model.pendingBatch == nil, model.removingName == nil, !showingHistory else { return }
         partialApprovalsByApp.removeAll()
         model.receipt = nil
         model.refresh(includingContainers: includingContainers)
+    }
+
+    /// A scan or Put Back changes what the bed's review was built from, so an app
+    /// lifted out of the bed goes back first, as if you had chosen Keep. The bed's
+    /// review is not modal, so these commands are still in reach while it is open.
+    private func setDownLiftedApp() {
+        guard let plan = model.pendingPlan, model.pendingBatch == nil,
+              plan.app.id == stage.subjectID, stage.phase == .lifted || stage.phase == .straining else { return }
+        model.pendingPlan = nil
+        stage.replant()
     }
 
 
@@ -1163,5 +1251,63 @@ private struct TrashHistoryView: View {
             if value { selected.insert(record.id) }
             else { selected.remove(record.id) }
         })
+    }
+}
+
+
+/// Keeps the Uproot bed in step with the model: a new selection puts any lifted
+/// app back, and a finished removal tells the bed whether the app actually left.
+private struct UprootSync: ViewModifier {
+    let model: AppModel
+    let stage: UprootStage
+    let moveToTrash: MoveToTrashAction?
+    let searchFocused: FocusState<Bool>.Binding
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { stage.present(model.selectedRow?.id) }
+            .onChange(of: model.selectedRow?.id) { old, new in
+                if let plan = model.pendingPlan, plan.app.id == old, [.lifted, .straining].contains(stage.phase) {
+                    model.pendingPlan = nil
+                }
+                stage.present(new)
+            }
+            // Watch the combined condition, not `removingName` alone: a removal that
+            // starts and fails within one frame never shows a change of name.
+            .onChange(of: stage.phase == .departing && model.removingName == nil) { _, finished in
+                guard finished, let departed = stage.departed else { return }
+                let stillPresent = departed.movedRootIDs.filter { AppScanner.fileIdentity(at: URL(fileURLWithPath: $0)) != nil }
+                stage.removalFinished(appRemoved: !model.rows.contains { $0.id == departed.subject.app.id },
+                                      stillPresent: Set(stillPresent))
+            }
+            .onChange(of: stage.phase == .lifted) { _, lifted in
+                // Return confirms the manifest; it must not be swallowed by the search field.
+                if lifted { searchFocused.wrappedValue = false }
+            }
+            .onChange(of: stage.phase) { _, phase in
+                // The selection may have changed while an app was on its way out.
+                guard phase == .gone || phase == .resting, let id = model.selectedRow?.id,
+                      id != stage.subjectID else { return }
+                stage.present(id)
+            }
+            .onChange(of: restoredDepartureID) { _, id in
+                // Put Back (or a rescan) brought the departed app back, so the hole it
+                // left is no longer true. Show it planted again, as Finder selects an
+                // item it puts back, unless other apps have been chosen since.
+                guard let id else { return }
+                if model.tableSelection.isEmpty {
+                    model.tableSelection = [id]
+                } else {
+                    stage.present(model.selectedRow?.id)
+                }
+            }
+            .focusedSceneValue(\.moveToTrash, moveToTrash)
+    }
+
+    /// The app whose hole the bed is showing, once it is back in the list.
+    private var restoredDepartureID: String? {
+        guard stage.phase == .gone, let id = stage.departed?.subject.app.id,
+              model.rows.contains(where: { $0.id == id }) else { return nil }
+        return id
     }
 }
