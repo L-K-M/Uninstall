@@ -42,6 +42,14 @@ nothing is deleted directly.
 - Keep destructive logic in testable models and services. SwiftUI views only
   present state and collect intent.
 
+## Mac checks on GitHub
+
+GitHub has few Mac machines, so its Mac jobs run only for releases and when
+started by hand: `gh workflow run ci.yml --ref <branch>`. On pull requests
+they are skipped. After changing code that only a Mac can build, run the build
+and the tests on a Mac before merging, or start the job by hand and wait for
+it.
+
 <!-- shared-rules:start -->
 
 ## Working practices
