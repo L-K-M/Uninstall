@@ -261,8 +261,8 @@ struct ContentView: View {
         let selection = Binding(
             get: { model.tableSelection },
             set: { ids in
-                let hidden = model.tableSelection.subtracting(rows.map(\.id))
-                model.tableSelection = ids.union(hidden)
+                model.updateTableSelection(ids, visible: Set(rows.map(\.id)),
+                                           extending: !NSEvent.modifierFlags.isDisjoint(with: [.command, .shift]))
                 // Choosing an app in the list moves focus out of the search field, as a
                 // click in a Finder or Mail list does, so ⌘⌫ and Return act on the app.
                 searchFocused = false

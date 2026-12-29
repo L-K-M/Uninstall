@@ -1008,6 +1008,24 @@ final class UninstallTests: XCTestCase {
     }
 
     @MainActor
+    func testClickingAnAppDropsASelectionTheFilterHides() {
+        let model = AppModel(scanner: scanner)
+        model.tableSelection = ["Editor"]
+
+        // Searching hides Editor. The table drops it, the model remembers it.
+        model.updateTableSelection([], visible: ["Reader", "Notes"], extending: false)
+        XCTAssertEqual(model.tableSelection, ["Editor"])
+
+        // ⌘-click adds to it, so apps can be collected over several searches.
+        model.updateTableSelection(["Notes"], visible: ["Reader", "Notes"], extending: true)
+        XCTAssertEqual(model.tableSelection, ["Editor", "Notes"])
+
+        // A plain click starts over.
+        model.updateTableSelection(["Reader"], visible: ["Reader", "Notes"], extending: false)
+        XCTAssertEqual(model.tableSelection, ["Reader"], "Editor would join the review unseen")
+    }
+
+    @MainActor
     func testPartialBatchRemovalKeepsSurvivingMeasurements() async throws {
         try makeApp(relativePath: "A.app")
         try makeApp(relativePath: "B.app")
