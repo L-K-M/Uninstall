@@ -1049,6 +1049,43 @@ final class UninstallTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(model.receipt).problems.isEmpty)
     }
 
+    /// Apps are listed before their files are measured, and the review buttons
+    /// already work then.
+    @MainActor
+    func testBatchReviewWaitsUntilRelatedFilesAreKnown() async throws {
+        for name in ["Editor", "Reader"] {
+            try makeApp(relativePath: "\(name).app", bundleIdentifier: "\(identifier).\(name)")
+            try makeFile(at: library.appendingPathComponent("Caches/\(identifier).\(name)/data"))
+        }
+        let model = AppModel(scanner: scanner)
+        let review: @MainActor @Sendable () -> Void = {
+            for row in model.rows { model.setChecked(true, for: row) }
+            model.prepareSelectedRemoval(relatedIDs: { Set(($0.footprint?.relatedItems ?? []).map(\.id)) })
+        }
+
+        // The change is announced before the rows are stored, and the scan leaves
+        // the main actor only to measure. This task therefore runs in between.
+        let listed = expectation(description: "apps listed")
+        withObservationTracking { _ = model.rows } onChange: {
+            Task { @MainActor in
+                XCTAssertEqual(model.rows.count, 2)
+                XCTAssertEqual(model.completedScans, 0)
+                review()
+                XCTAssertNil(model.pendingBatch, "removing the apps now would leave their caches behind")
+                XCTAssertTrue(model.notice?.message.contains("Editor") ?? false, "the refusal names the apps")
+                listed.fulfill()
+            }
+        }
+        model.refresh()
+        await fulfillment(of: [listed], timeout: 10)
+
+        model.pendingBatch = nil
+        try await waitFor { !model.isScanning }
+        review()
+        let batch = try XCTUnwrap(model.pendingBatch)
+        XCTAssertEqual(batch.plans.map(\.relatedItems.count), [1, 1])
+    }
+
     @MainActor
     private func waitFor(_ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(10)

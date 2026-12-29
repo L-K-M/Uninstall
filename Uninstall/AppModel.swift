@@ -504,6 +504,13 @@ final class AppModel {
         let ids = checkedApps.isEmpty ? tableSelection : checkedApps
         let selected = orderedRows.filter { ids.contains($0.id) }
         guard !selected.isEmpty, selected.count == ids.count else { return }
+        let measuring = selected.filter { $0.footprint == nil }
+        guard measuring.isEmpty else {
+            notice = RemovalNotice(title: "Some selected apps are still being measured",
+                                   message: measuring.map(\.app.name).joined(separator: "\n")
+                                       + "\n\nTheir related files aren’t known yet. Try again in a moment.")
+            return
+        }
         var plans: [RemovalPlan] = []
         var blocked: [String] = []
         for row in selected {
@@ -535,14 +542,15 @@ final class AppModel {
     }
 
     private func makePlan(for row: AppRow, relatedIDs: Set<String>) -> RemovalPlan? {
+        // Without a measurement the plan would hold the app alone and leave its files behind.
         guard let current = rows.first(where: { $0.id == row.id && $0.app.identity == row.app.identity }),
-              !current.app.isProtected
+              !current.app.isProtected, let footprint = current.footprint
         else { return nil }
 
-        let related = current.hasOtherInstallations || !hasCompleteDiscovery ? [] : (current.footprint?.relatedItems ?? []).filter {
+        let related = current.hasOtherInstallations || !hasCompleteDiscovery ? [] : footprint.relatedItems.filter {
             relatedIDs.contains($0.id) && $0.canRemove
         }
-        return RemovalPlan(app: current.app, relatedItems: related, bundleUsage: current.footprint?.bundle)
+        return RemovalPlan(app: current.app, relatedItems: related, bundleUsage: footprint.bundle)
     }
 
     func confirmRemoval(_ plan: RemovalPlan) {
