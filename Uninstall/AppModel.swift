@@ -318,6 +318,16 @@ final class AppModel {
         !isDiscovering && removingName == nil && !restoring && pendingPlan == nil && pendingBatch == nil
     }
 
+    /// The table reports only rows it shows. An app that a filter hides stays
+    /// selected until the filter is cleared, or until a click without ⌘ or ⇧
+    /// (`extending`) starts a new selection, as in the Finder.
+    func updateTableSelection(_ ids: Set<String>, visible: Set<String>, extending: Bool) {
+        let hidden = tableSelection.subtracting(visible)
+        // What the table reports when a filter took rows away. Nobody clicked.
+        let isNarrowed = ids == tableSelection.intersection(visible)
+        tableSelection = extending || isNarrowed ? ids.union(hidden) : ids
+    }
+
     func setChecked(_ checked: Bool, for row: AppRow) {
         if checked {
             guard !row.app.isProtected else { return }
